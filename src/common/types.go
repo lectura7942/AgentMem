@@ -1,0 +1,219 @@
+// Package common holds the types shared by the coordinator, backups, view
+// manager and client library: views, log entries, RPC messages and timing.
+package common
+
+import "time"
+
+// Err is the application-level result of an RPC. Transport failures are
+// reported separately as a Go error from transport.Endpoint.Call.
+type Err string
+
+const (
+	OK Err = "OK"
+	// ErrNoKey: the key does not exist.
+	ErrNoKey Err = "ErrNoKey"
+	// ErrWrongServer: the receiver is not the coordinator of the current view.
+	ErrWrongServer Err = "ErrWrongServer"
+	// ErrNotReady: the receiver is the coordinator but cannot answer yet
+	// (activation in progress, post-promotion wait, or read lease expired).
+	ErrNotReady Err = "ErrNotReady"
+	// ErrTimeout: the write was not committed in time; its outcome is unknown.
+	ErrTimeout Err = "ErrTimeout"
+	// ErrStaleView: the sender's view number is older than the receiver's.
+	ErrStaleView Err = "ErrStaleView"
+	// ErrLogMismatch: the backup is missing entries before PrevIndex.
+	ErrLogMismatch Err = "ErrLogMismatch"
+)
+
+// View is one configuration chosen by the view manager. View numbers only
+// grow; every server-to-server message carries one, which fences off servers
+// from older views.
+type View struct {
+	Num     uint64
+	Primary string
+	Backups []string
+}
+
+func (v View) Clone() View {
+	v.Backups = append([]string(nil), v.Backups...)
+	return v
+}
+
+func (v View) IsBackup(name string) bool {
+	for _, b := range v.Backups {
+		if b == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Members returns the coordinator followed by the backups.
+func (v View) Members() []string {
+	if v.Primary == "" {
+		return nil
+	}
+	return append([]string{v.Primary}, v.Backups...)
+}
+
+// OpKind names the kind of a log entry. The coordinator resolves CAS before
+// logging, so a successful Put or CAS is logged as a plain OpSet.
+type OpKind uint8
+
+const (
+	OpSet OpKind = iota + 1
+)
+
+// Entry is one write in the replicated log. Entries are deterministic: a
+// replica applies them without re-evaluating any condition.
+type Entry struct {
+	Index    uint64 // position in the log, starting at 1
+	View     uint64 // view in which the coordinator created the entry
+	Kind     OpKind
+	NS       string
+	Key      string
+	Value    []byte
+	Version  uint64 // the key's version after this entry
+	ClientID string
+	Seq      uint64
+}
+
+// SameAs reports whether e and o are the same log entry.
+func (e Entry) SameAs(o Entry) bool {
+	return e.Index == o.Index && e.View == o.View
+}
+
+// ---- Client -> coordinator ----
+
+type GetArgs struct {
+	NS, Key  string
+	ClientID string
+	Seq      uint64
+}
+
+type GetReply struct {
+	Err     Err
+	Value   []byte
+	Version uint64
+	View    uint64
+}
+
+type PutArgs struct {
+	NS, Key  string
+	Value    []byte
+	ClientID string
+	Seq      uint64
+}
+
+type PutReply struct {
+	Err     Err
+	Version uint64
+	View    uint64
+}
+
+// CASArgs: ExpectedVersion 0 means "only if the key does not exist yet".
+type CASArgs struct {
+	NS, Key         string
+	ExpectedVersion uint64
+	Value           []byte
+	ClientID        string
+	Seq             uint64
+}
+
+// CASReply: when Swapped, Version is the new version; otherwise it is the
+// key's current version.
+type CASReply struct {
+	Err     Err
+	Swapped bool
+	Version uint64
+	View    uint64
+}
+
+// ---- Coordinator -> backup ----
+
+// ReplicateArgs carries log entries (possibly none, as a heartbeat) from the
+// coordinator to one backup. Entries start at PrevIndex+1.
+type ReplicateArgs struct {
+	View        uint64
+	Primary     string
+	PrevIndex   uint64
+	Entries     []Entry
+	CommitIndex uint64
+}
+
+type ReplicateReply struct {
+	Err        Err
+	View       uint64
+	MatchIndex uint64 // backup's log matches the coordinator's up to here
+	LastIndex  uint64 // backup's last log index
+}
+
+// FetchLogArgs is sent by a newly promoted coordinator to each backup. It
+// moves the backup into the new view (fencing the old coordinator) and
+// returns any log suffix the new coordinator lacks.
+type FetchLogArgs struct {
+	View      uint64
+	Primary   string
+	FromIndex uint64
+}
+
+type FetchLogReply struct {
+	Err         Err
+	View        uint64
+	Entries     []Entry
+	LastIndex   uint64
+	CommitIndex uint64
+}
+
+// ---- Server/client -> view manager ----
+
+type PingArgs struct {
+	Server    string
+	ViewNum   uint64 // latest view the server knows
+	LastIndex uint64
+}
+
+type PingReply struct {
+	View View
+}
+
+type GetViewArgs struct {
+	Client string // gob needs at least one exported field
+}
+
+type GetViewReply struct {
+	View View
+}
+
+// Timing collects every timeout in the system. The safety argument needs
+// PromotionWait > LeaseTimeout (plus a margin for clock drift).
+type Timing struct {
+	// PingInterval: how often servers ping the view manager and the view
+	// manager checks for dead servers.
+	PingInterval time.Duration
+	// DeadTimeout: the view manager declares a server dead after this long
+	// without a ping.
+	DeadTimeout time.Duration
+	// ReplicateInterval: idle heartbeat period from coordinator to backups.
+	ReplicateInterval time.Duration
+	// LeaseTimeout: the coordinator answers reads only while every backup
+	// confirmed its view within this window.
+	LeaseTimeout time.Duration
+	// PromotionWait: a newly promoted coordinator answers nothing for this
+	// long, so the old coordinator's read lease has expired first.
+	PromotionWait time.Duration
+	// WriteTimeout: how long the coordinator waits for a write to commit
+	// before telling the client to retry.
+	WriteTimeout time.Duration
+}
+
+func DefaultTiming() Timing {
+	return Timing{
+		PingInterval:      10 * time.Millisecond,
+		DeadTimeout:       100 * time.Millisecond,
+		ReplicateInterval: 10 * time.Millisecond,
+		LeaseTimeout:      100 * time.Millisecond,
+		PromotionWait:     150 * time.Millisecond,
+		WriteTimeout:      500 * time.Millisecond,
+	}
+}
