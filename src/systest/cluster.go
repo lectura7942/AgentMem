@@ -1,0 +1,124 @@
+// Package systest runs whole AgentMem clusters (view manager, servers,
+// clients) on the fault-injecting network and checks specification
+// properties.
+package systest
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"agentmem/client"
+	"agentmem/common"
+	"agentmem/server"
+	"agentmem/transport"
+	"agentmem/viewmgr"
+)
+
+const vmName = "vm"
+
+type Cluster struct {
+	t       *testing.T
+	Net     *transport.Network
+	Timing  common.Timing
+	VM      *viewmgr.ViewManager
+	Names   []string
+	Servers map[string]*server.Server
+}
+
+// NewCluster starts a view manager and n servers ("s1".."sn"); s1 is the
+// first coordinator. Everything is killed when the test ends.
+func NewCluster(t *testing.T, n int, seed int64) *Cluster {
+	t.Helper()
+	c := &Cluster{
+		t:       t,
+		Net:     transport.NewNetwork(seed),
+		Timing:  common.DefaultTiming(),
+		Servers: make(map[string]*server.Server),
+	}
+	c.Net.SetTimeout(50 * time.Millisecond)
+	for i := 1; i <= n; i++ {
+		c.Names = append(c.Names, fmt.Sprintf("s%d", i))
+	}
+	c.VM = viewmgr.New(c.Names, c.Timing)
+	c.Net.AddNode(vmName, c.VM)
+	for _, name := range c.Names {
+		s := server.New(name, vmName, c.Net.Endpoint(name), c.Timing)
+		c.Servers[name] = s
+		c.Net.AddNode(name, s)
+	}
+	c.VM.Start()
+	for _, s := range c.Servers {
+		s.Start()
+	}
+	t.Cleanup(c.Shutdown)
+	return c
+}
+
+func (c *Cluster) Shutdown() {
+	c.VM.Kill()
+	for _, s := range c.Servers {
+		s.Kill()
+	}
+}
+
+// Clerk returns a client with the given ID.
+func (c *Cluster) Clerk(id string) *client.Clerk {
+	return client.New(c.Net.Endpoint(id), vmName, id)
+}
+
+// Kill crash-stops a server.
+func (c *Cluster) Kill(name string) {
+	c.Net.SetEnabled(name, false)
+	c.Servers[name].Kill()
+}
+
+func (c *Cluster) View() common.View { return c.VM.CurrentView() }
+
+// WaitView waits until the view manager's view satisfies pred.
+func (c *Cluster) WaitView(pred func(common.View) bool, timeout time.Duration) common.View {
+	c.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if v := c.View(); pred(v) {
+			return v
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	c.t.Fatalf("view condition not met within %v; view is %+v", timeout, c.View())
+	return common.View{}
+}
+
+// WaitServing waits until the current coordinator answers a write.
+func (c *Cluster) WaitServing(timeout time.Duration) {
+	c.t.Helper()
+	ck := c.Clerk("waiter")
+	ck.Timeout = timeout
+	if _, err := ck.Put("_", "ping", []byte("x")); err != nil {
+		c.t.Fatalf("cluster not serving: %v", err)
+	}
+}
+
+// CheckAppliedPrefix checks property 3 (single order): for any two servers,
+// one's applied log is a prefix of the other's.
+func (c *Cluster) CheckAppliedPrefix() {
+	c.t.Helper()
+	logs := make(map[string][]common.Entry)
+	for name, s := range c.Servers {
+		logs[name] = s.AppliedEntries()
+	}
+	for a, la := range logs {
+		for b, lb := range logs {
+			if a >= b {
+				continue
+			}
+			n := min(len(la), len(lb))
+			for i := 0; i < n; i++ {
+				x, y := la[i], lb[i]
+				if !x.SameAs(y) || x.NS != y.NS || x.Key != y.Key || x.Version != y.Version || string(x.Value) != string(y.Value) {
+					c.t.Fatalf("property 3 violated: %s and %s differ at index %d: %+v vs %+v", a, b, i+1, x, y)
+				}
+			}
+		}
+	}
+}
