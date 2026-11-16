@@ -226,32 +226,46 @@ func TestPartitionOldCoordinator(t *testing.T) {
 	old := v0.Primary
 
 	ckNew := c.Clerk("cnew")
-	ckOld := c.Clerk("cold")
+	ckOld := c.Clerk("cold")    // writes through the old coordinator
+	ckOldR := c.Clerk("cold-r") // reads through the old coordinator
 	if _, err := ckNew.Put("notes", "budget", []byte("2000")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ckOld.StrongGet("notes", "budget"); err != nil { // cold learns the coordinator
-		t.Fatal(err)
+	for _, ck := range []interface {
+		StrongGet(ns, key string) ([]byte, uint64, error)
+	}{ckOld, ckOldR} { // both clients learn the coordinator
+		if _, _, err := ck.StrongGet("notes", "budget"); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	c.Net.Partition([]string{old, "cold"})
+	c.Net.Partition([]string{old, "cold", "cold-r"})
 	partAt := time.Now()
 
-	// The cut-off client keeps trying to write and read through the old
-	// coordinator. No write may succeed.
+	// The cut-off clients keep writing and reading through the old
+	// coordinator. Reads and writes run in separate loops so the reads start
+	// right away, while the old coordinator's lease is still valid, instead
+	// of waiting behind a write that can never succeed.
 	ckOld.Timeout = 200 * time.Millisecond
+	ckOldR.Timeout = 5 * time.Millisecond
 	var oldWriteOK atomic.Bool
 	var mu sync.Mutex
 	var oldReads []time.Time
 	var stop atomic.Bool
-	done := make(chan struct{})
+	var loops sync.WaitGroup
+	loops.Add(2)
 	go func() {
-		defer close(done)
+		defer loops.Done()
 		for !stop.Load() {
 			if _, err := ckOld.Put("notes", "budget", []byte("OLD")); err == nil {
 				oldWriteOK.Store(true)
 			}
-			if _, _, err := ckOld.StrongGet("notes", "budget"); err == nil {
+		}
+	}()
+	go func() {
+		defer loops.Done()
+		for !stop.Load() {
+			if _, _, err := ckOldR.StrongGet("notes", "budget"); err == nil {
 				mu.Lock()
 				oldReads = append(oldReads, time.Now())
 				mu.Unlock()
@@ -270,12 +284,15 @@ func TestPartitionOldCoordinator(t *testing.T) {
 		}
 	}
 	stop.Store(true)
-	<-done
+	loops.Wait()
 
 	if oldWriteOK.Load() {
 		t.Fatal("property 9: the partitioned old coordinator acknowledged a write")
 	}
 	mu.Lock()
+	if len(oldReads) == 0 {
+		t.Fatal("old coordinator answered no reads during its lease; the read-fencing check below would pass vacuously")
+	}
 	for _, at := range oldReads {
 		if !at.Before(firstNewAck) {
 			t.Fatalf("property 9: old coordinator answered a read at +%v, after the new view's first write at +%v",
