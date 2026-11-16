@@ -55,7 +55,12 @@ func TestKillCoordinatorDuringWrites(t *testing.T) {
 
 	var mu sync.Mutex
 	acked := make(map[string]string)
-	var ackTimes []time.Time
+	// When each acknowledged Put started and when it returned. Property 11 only
+	// counts writes that started after the kill: a write committed by the old
+	// coordinator can return a few microseconds after the kill, which would
+	// make writes look like they "resumed" before any failover happened.
+	type ackedWrite struct{ start, ack time.Time }
+	var writes []ackedWrite
 	var stop atomic.Bool
 	var wg sync.WaitGroup
 	for w := 0; w < 4; w++ {
@@ -66,10 +71,11 @@ func TestKillCoordinatorDuringWrites(t *testing.T) {
 			for i := 0; !stop.Load(); i++ {
 				key := fmt.Sprintf("w%d-%d", w, i)
 				val := fmt.Sprintf("v%d-%d", w, i)
+				start := time.Now()
 				if _, err := ck.Put("findings", key, []byte(val)); err == nil {
 					mu.Lock()
 					acked[key] = val
-					ackTimes = append(ackTimes, time.Now())
+					writes = append(writes, ackedWrite{start: start, ack: time.Now()})
 					mu.Unlock()
 				}
 			}
@@ -88,9 +94,9 @@ func TestKillCoordinatorDuringWrites(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for resumed == 0 && time.Now().Before(deadline) {
 		mu.Lock()
-		for _, at := range ackTimes {
-			if at.After(killAt) {
-				resumed = at.Sub(killAt)
+		for _, w := range writes {
+			if w.start.After(killAt) {
+				resumed = w.ack.Sub(killAt)
 				break
 			}
 		}
@@ -226,32 +232,48 @@ func TestPartitionOldCoordinator(t *testing.T) {
 	old := v0.Primary
 
 	ckNew := c.Clerk("cnew")
-	ckOld := c.Clerk("cold")
+	ckOld := c.Clerk("cold")       // Cut-off writer
+	ckOldR := c.Clerk("cold-read") // Cut-off reader
 	if _, err := ckNew.Put("notes", "budget", []byte("2000")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ckOld.StrongGet("notes", "budget"); err != nil { // cold learns the coordinator
-		t.Fatal(err)
+	// Both cut-off clients learn the coordinator before the partition
+	for _, ck := range []interface {
+		StrongGet(ns, key string) ([]byte, uint64, error)
+	}{ckOld, ckOldR} {
+		if _, _, err := ck.StrongGet("notes", "budget"); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	c.Net.Partition([]string{old, "cold"})
+	c.Net.Partition([]string{old, "cold", "cold-read"})
 	partAt := time.Now()
 
-	// The cut-off client keeps trying to write and read through the old
-	// coordinator. No write may succeed.
+	// The cut-off clients keep trying to write and read through the old
+	// coordinator. No write may succeed, and reads must stop once its lease
+	// runs out. Writes and reads run in separate goroutines: a write blocks
+	// for the whole WriteTimeout (500ms), which is longer than the lease
+	// (100ms), so reads issued after writes would never land inside the lease.
 	ckOld.Timeout = 200 * time.Millisecond
+	ckOldR.Timeout = 200 * time.Millisecond
 	var oldWriteOK atomic.Bool
 	var mu sync.Mutex
 	var oldReads []time.Time
 	var stop atomic.Bool
-	done := make(chan struct{})
+	var cut sync.WaitGroup
+	cut.Add(2)
 	go func() {
-		defer close(done)
+		defer cut.Done()
 		for !stop.Load() {
 			if _, err := ckOld.Put("notes", "budget", []byte("OLD")); err == nil {
 				oldWriteOK.Store(true)
 			}
-			if _, _, err := ckOld.StrongGet("notes", "budget"); err == nil {
+		}
+	}()
+	go func() {
+		defer cut.Done()
+		for !stop.Load() {
+			if _, _, err := ckOldR.StrongGet("notes", "budget"); err == nil {
 				mu.Lock()
 				oldReads = append(oldReads, time.Now())
 				mu.Unlock()
@@ -270,12 +292,18 @@ func TestPartitionOldCoordinator(t *testing.T) {
 		}
 	}
 	stop.Store(true)
-	<-done
+	cut.Wait()
 
 	if oldWriteOK.Load() {
 		t.Fatal("property 9: the partitioned old coordinator acknowledged a write")
 	}
 	mu.Lock()
+	// The old coordinator should answer reads until its lease runs out. If it
+	// answered none, the lease checks below passed without checking anything.
+	if len(oldReads) == 0 {
+		mu.Unlock()
+		t.Fatal("setup: the old coordinator answered no reads, so the read lease was never exercised")
+	}
 	for _, at := range oldReads {
 		if !at.Before(firstNewAck) {
 			t.Fatalf("property 9: old coordinator answered a read at +%v, after the new view's first write at +%v",
