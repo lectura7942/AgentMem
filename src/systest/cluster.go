@@ -18,7 +18,7 @@ import (
 const vmName = "vm"
 
 type Cluster struct {
-	t       *testing.T
+	t       testing.TB // *testing.T for tests, *testing.B for benchmarks
 	Net     *transport.Network
 	Timing  common.Timing
 	VM      *viewmgr.ViewManager
@@ -28,7 +28,7 @@ type Cluster struct {
 
 // NewCluster starts a view manager and n servers ("s1".."sn"); s1 is the
 // first coordinator. Everything is killed when the test ends.
-func NewCluster(t *testing.T, n int, seed int64) *Cluster {
+func NewCluster(t testing.TB, n int, seed int64) *Cluster {
 	t.Helper()
 	c := &Cluster{
 		t:       t,

@@ -55,7 +55,12 @@ func TestKillCoordinatorDuringWrites(t *testing.T) {
 
 	var mu sync.Mutex
 	acked := make(map[string]string)
-	var ackTimes []time.Time
+	// When each acknowledged Put started and when it returned. Property 11 only
+	// counts writes that started after the kill: a write committed by the old
+	// coordinator can return a few microseconds after the kill, which would
+	// make writes look like they "resumed" before any failover happened.
+	type ackedWrite struct{ start, ack time.Time }
+	var writes []ackedWrite
 	var stop atomic.Bool
 	var wg sync.WaitGroup
 	for w := 0; w < 4; w++ {
@@ -66,10 +71,11 @@ func TestKillCoordinatorDuringWrites(t *testing.T) {
 			for i := 0; !stop.Load(); i++ {
 				key := fmt.Sprintf("w%d-%d", w, i)
 				val := fmt.Sprintf("v%d-%d", w, i)
+				start := time.Now()
 				if _, err := ck.Put("findings", key, []byte(val)); err == nil {
 					mu.Lock()
 					acked[key] = val
-					ackTimes = append(ackTimes, time.Now())
+					writes = append(writes, ackedWrite{start: start, ack: time.Now()})
 					mu.Unlock()
 				}
 			}
@@ -88,9 +94,9 @@ func TestKillCoordinatorDuringWrites(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for resumed == 0 && time.Now().Before(deadline) {
 		mu.Lock()
-		for _, at := range ackTimes {
-			if at.After(killAt) {
-				resumed = at.Sub(killAt)
+		for _, w := range writes {
+			if w.start.After(killAt) {
+				resumed = w.ack.Sub(killAt)
 				break
 			}
 		}
