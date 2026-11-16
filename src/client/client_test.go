@@ -177,3 +177,243 @@ func TestCAS(t *testing.T) {
 		})
 	}
 }
+
+// === Retries and Coordinator Discovery ===
+
+// changeableVM is a view manager whose coordinator a test can change mid-run
+type changeableVM struct {
+	mux     sync.Mutex // Lock to protect num and primary
+	num     uint64     // Current view number
+	primary string     // Coordinator named in every GetView reply
+}
+
+// setPrimary starts a new view with primary as the coordinator
+func (vm *changeableVM) setPrimary(primary string) {
+	vm.mux.Lock()
+	defer vm.mux.Unlock()
+	vm.num += 1
+	vm.primary = primary
+}
+
+// handler answers GetView with the current view
+func (vm *changeableVM) handler() handler {
+	return func(method string, args, reply any) error {
+		vm.mux.Lock()
+		defer vm.mux.Unlock()
+		reply.(*common.GetViewReply).View = common.View{Num: vm.num, Primary: vm.primary}
+		return nil
+	}
+}
+
+// After a failover the old coordinator replies ErrWrongServer. The clerk asks the view manager again and retries at the new coordinator
+func TestFollowsNewCoordinator(t *testing.T) {
+	f := newFake()
+	vm := &changeableVM{num: 1, primary: "s1"}
+	f.handle("vm", vm.handler())
+	f.handle("s1", func(method string, args, reply any) error {
+		// s1 was replaced: from now on the view manager names s2
+		vm.setPrimary("s2")
+		reply.(*common.GetReply).Err = common.ErrWrongServer
+		return nil
+	})
+	f.handle("s2", func(method string, args, reply any) error {
+		r := reply.(*common.GetReply)
+		r.Err = common.OK
+		r.Value = []byte("from s2")
+		r.Version = 4
+		return nil
+	})
+	ck := newTestClerk(f)
+
+	val, ver, err := ck.StrongGet("notes", "budget")
+	if err != nil || string(val) != "from s2" || ver != 4 {
+		t.Fatalf("StrongGet = %q, %d, %v; want \"from s2\", 4, nil", val, ver, err)
+	}
+	if n1, n2 := f.countCalls("s1"), f.countCalls("s2"); n1 != 1 || n2 != 1 {
+		t.Fatalf("clerk called s1 %d times and s2 %d times; want 1 each", n1, n2)
+	}
+}
+
+// ErrNotReady, ErrTimeout and lost messages are temporary: the clerk retries the same coordinator until it answers OK
+func TestRetriesUntilOK(t *testing.T) {
+	tests := []struct {
+		name string
+		fail func(r *common.PutReply) error // How s1 fails one attempt
+	}{
+		{name: "ErrNotReady", fail: func(r *common.PutReply) error {
+			r.Err = common.ErrNotReady
+			return nil
+		}},
+		{name: "ErrTimeout", fail: func(r *common.PutReply) error {
+			r.Err = common.ErrTimeout
+			return nil
+		}},
+		{name: "lost message", fail: func(r *common.PutReply) error {
+			return transport.ErrUnreachable
+		}},
+	}
+	const failures = 2 // s1 fails this many attempts, then answers OK
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake()
+			f.handle("vm", fixedViewVM("s1"))
+			attempts := 0 // Only the clerk's goroutine runs the handler, so no lock is needed
+			f.handle("s1", func(method string, args, reply any) error {
+				attempts += 1
+				r := reply.(*common.PutReply)
+				if attempts <= failures {
+					return tc.fail(r)
+				}
+				r.Err = common.OK
+				r.Version = 1
+				return nil
+			})
+			ck := newTestClerk(f)
+
+			v, err := ck.Put("notes", "budget", []byte("2000"))
+			if err != nil || v != 1 {
+				t.Fatalf("Put = %d, %v; want 1, nil", v, err)
+			}
+			if n := f.countCalls("s1"); n != failures+1 {
+				t.Fatalf("clerk called s1 %d times; want %d", n, failures+1)
+			}
+		})
+	}
+}
+
+// If the view manager is unreachable, the clerk keeps retrying the coordinator it already knows
+func TestKeepsPrimaryWhenVMDown(t *testing.T) {
+	f := newFake()
+	f.handle("vm", fixedViewVM("s1"))
+	attempts := 0
+	f.handle("s1", func(method string, args, reply any) error {
+		attempts += 1
+		r := reply.(*common.PutReply)
+		// Fail the second Put's first attempt, so the clerk tries to refresh the view
+		if attempts == 2 {
+			r.Err = common.ErrNotReady
+			return nil
+		}
+		r.Err = common.OK
+		r.Version = 1
+		return nil
+	})
+	ck := newTestClerk(f)
+
+	// The first Put teaches the clerk that s1 is the coordinator
+	if _, err := ck.Put("notes", "budget", []byte("2000")); err != nil {
+		t.Fatalf("first Put: %v", err)
+	}
+
+	// The refresh after the failed attempt can't reach the view manager, so the clerk must keep s1
+	f.handle("vm", nil)
+	if _, err := ck.Put("notes", "budget", []byte("1500")); err != nil {
+		t.Fatalf("Put with the view manager down: %v", err)
+	}
+	if n := f.countCalls("s1"); n != 3 {
+		t.Fatalf("clerk called s1 %d times; want 3", n)
+	}
+}
+
+// When nothing answers, the clerk gives up with ErrUnavailable once Timeout passes
+func TestUnavailableAfterTimeout(t *testing.T) {
+	tests := []struct {
+		name string
+		vm   handler // nil makes the view manager unreachable
+	}{
+		{name: "coordinator unreachable", vm: fixedViewVM("s1")}, // s1 has no handler
+		{name: "view manager unreachable", vm: nil},              // The clerk never learns a coordinator
+	}
+	timeout := 100 * time.Millisecond
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake()
+			f.handle("vm", tc.vm)
+			ck := newTestClerk(f)
+			ck.Timeout = timeout
+
+			start := time.Now()
+			_, err := ck.Put("notes", "budget", []byte("2000"))
+			elapsed := time.Since(start)
+
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("Put err = %v; want ErrUnavailable", err)
+			}
+			// The deadline is checked after each attempt, so the clerk may run one retry past Timeout.
+			// The upper bound is loose so a slow machine doesn't fail the test
+			if elapsed < timeout || elapsed > timeout+200*time.Millisecond {
+				t.Fatalf("Put gave up after %v; want about %v", elapsed, timeout)
+			}
+		})
+	}
+}
+
+// === Sequence Numbers ===
+
+// seqOf returns the client ID and sequence number carried in a client RPC's args
+func seqOf(args any) (string, uint64) {
+	switch a := args.(type) {
+	case *common.GetArgs:
+		return a.ClientID, a.Seq
+	case *common.PutArgs:
+		return a.ClientID, a.Seq
+	case *common.CASArgs:
+		return a.ClientID, a.Seq
+	}
+	return "", 0
+}
+
+// Every retry of one operation carries the same Seq, so the Sprint 2 duplicate table can recognize it as one operation.
+// The next operation gets a larger Seq, even if it is a different kind of operation
+func TestSeqStableAcrossRetries(t *testing.T) {
+	f := newFake()
+	f.handle("vm", fixedViewVM("s1"))
+	// Recorded when each call arrives, not read from f.calls afterwards: retries share one args pointer,
+	// so reading it later would only show the final value
+	var ids []string
+	var seqs []uint64
+	f.handle("s1", func(method string, args, reply any) error {
+		id, seq := seqOf(args)
+		ids = append(ids, id)
+		seqs = append(seqs, seq)
+		switch r := reply.(type) {
+		case *common.PutReply:
+			// Fail the Put's first two attempts so it is retried
+			if len(seqs) <= 2 {
+				r.Err = common.ErrNotReady
+				return nil
+			}
+			r.Err = common.OK
+		case *common.CASReply:
+			r.Err = common.OK
+			r.Swapped = true
+		}
+		return nil
+	})
+	ck := newTestClerk(f)
+
+	if _, err := ck.Put("notes", "budget", []byte("2000")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if _, _, err := ck.CAS("tasks", "t1", 0, []byte("a1")); err != nil {
+		t.Fatalf("CAS: %v", err)
+	}
+
+	if len(seqs) != 4 {
+		t.Fatalf("s1 got %d calls; want 3 for the Put and 1 for the CAS", len(seqs))
+	}
+	putSeq, casSeq := seqs[0], seqs[3]
+	if seqs[1] != putSeq || seqs[2] != putSeq {
+		t.Fatalf("Put attempts used Seq %v; every retry must reuse %d", seqs[:3], putSeq)
+	}
+	if casSeq <= putSeq {
+		t.Fatalf("CAS Seq %d is not greater than Put Seq %d", casSeq, putSeq)
+	}
+	for i, id := range ids {
+		if id != "a1" {
+			t.Fatalf("call %d carried ClientID %q; want \"a1\"", i, id)
+		}
+	}
+}
