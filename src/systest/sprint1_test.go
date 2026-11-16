@@ -232,38 +232,36 @@ func TestPartitionOldCoordinator(t *testing.T) {
 	old := v0.Primary
 
 	ckNew := c.Clerk("cnew")
-	ckOld := c.Clerk("cold")       // Cut-off writer
-	ckOldR := c.Clerk("cold-read") // Cut-off reader
+	ckOld := c.Clerk("cold")    // writes through the old coordinator
+	ckOldR := c.Clerk("cold-r") // reads through the old coordinator
 	if _, err := ckNew.Put("notes", "budget", []byte("2000")); err != nil {
 		t.Fatal(err)
 	}
-	// Both cut-off clients learn the coordinator before the partition
 	for _, ck := range []interface {
 		StrongGet(ns, key string) ([]byte, uint64, error)
-	}{ckOld, ckOldR} {
+	}{ckOld, ckOldR} { // both clients learn the coordinator
 		if _, _, err := ck.StrongGet("notes", "budget"); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	c.Net.Partition([]string{old, "cold", "cold-read"})
+	c.Net.Partition([]string{old, "cold", "cold-r"})
 	partAt := time.Now()
 
-	// The cut-off clients keep trying to write and read through the old
-	// coordinator. No write may succeed, and reads must stop once its lease
-	// runs out. Writes and reads run in separate goroutines: a write blocks
-	// for the whole WriteTimeout (500ms), which is longer than the lease
-	// (100ms), so reads issued after writes would never land inside the lease.
+	// The cut-off clients keep writing and reading through the old
+	// coordinator. Reads and writes run in separate loops so the reads start
+	// right away, while the old coordinator's lease is still valid, instead
+	// of waiting behind a write that can never succeed.
 	ckOld.Timeout = 200 * time.Millisecond
-	ckOldR.Timeout = 200 * time.Millisecond
+	ckOldR.Timeout = 5 * time.Millisecond
 	var oldWriteOK atomic.Bool
 	var mu sync.Mutex
 	var oldReads []time.Time
 	var stop atomic.Bool
-	var cut sync.WaitGroup
-	cut.Add(2)
+	var loops sync.WaitGroup
+	loops.Add(2)
 	go func() {
-		defer cut.Done()
+		defer loops.Done()
 		for !stop.Load() {
 			if _, err := ckOld.Put("notes", "budget", []byte("OLD")); err == nil {
 				oldWriteOK.Store(true)
@@ -271,7 +269,7 @@ func TestPartitionOldCoordinator(t *testing.T) {
 		}
 	}()
 	go func() {
-		defer cut.Done()
+		defer loops.Done()
 		for !stop.Load() {
 			if _, _, err := ckOldR.StrongGet("notes", "budget"); err == nil {
 				mu.Lock()
@@ -292,17 +290,14 @@ func TestPartitionOldCoordinator(t *testing.T) {
 		}
 	}
 	stop.Store(true)
-	cut.Wait()
+	loops.Wait()
 
 	if oldWriteOK.Load() {
 		t.Fatal("property 9: the partitioned old coordinator acknowledged a write")
 	}
 	mu.Lock()
-	// The old coordinator should answer reads until its lease runs out. If it
-	// answered none, the lease checks below passed without checking anything.
 	if len(oldReads) == 0 {
-		mu.Unlock()
-		t.Fatal("setup: the old coordinator answered no reads, so the read lease was never exercised")
+		t.Fatal("old coordinator answered no reads during its lease; the read-fencing check below would pass vacuously")
 	}
 	for _, at := range oldReads {
 		if !at.Before(firstNewAck) {
