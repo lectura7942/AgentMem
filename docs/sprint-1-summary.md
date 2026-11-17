@@ -4,7 +4,7 @@
 |---|---|
 | **Partner 1** | Mahek Vora, mbvora |
 | **Partner 2** | Jieun Kwon, jieunk |
-| **Commit summarized** | `b797653` (Make partition test exercise the read lease) |
+| **Commit summarized** | `44ba4f9` (Merge PR #1) |
 
 ## 1. Sprint goals and status
 
@@ -15,8 +15,7 @@
 | View manager with heartbeats, coordinator failover, view-number fencing | Done |
 | Fault-injecting transport (drop, delay, duplicate, reorder, partition, node kill) | Done  |
 | Tests: kill coordinator (1, 9, 11), CAS race (7), partition old coordinator (3, 9) | Done  |
-| [TODO: Partner 2's Sprint 1 goals] | [TODO] |
-
+|Benchmark code|Done for 4 metrics (rest need sprint 2 components)|
 
 
 ## 2. Core component (Goal 1)
@@ -26,10 +25,13 @@ Normal-case operation works end to end in Go (`src/`). Each server is the coordi
 Changes from the proposal:
 - **The post-promotion wait also blocks reads.** The proposal had a newly promoted coordinator wait one timeout before acknowledging writes. Without also blocking reads, the old coordinator could answer reads on its lease while the new one answered reads that included newer entries, which breaks linearizability.
 - **The coordinator's read check is a lease.** It answers reads only while every backup accepted one of its messages in the current view within `LeaseTimeout`. The post-promotion wait is longer than that lease.
-- **Removed servers can't rejoin yet.** A crashed or removed server stays out until state transfer exists (Sprint 2).
-- **A retried CAS can be a false negative.** Until the duplicate table exists, a retried CAS that already succeeded can report failure. This is a false negative and never creates a second winner.
 
-Remaining work: state transfer for restarted backups (Partner 1). WAL, checkpoints, duplicate table, client cache with invalidation, and Append/Scan (Partner 2).
+Remaining work:
+- State transfer (Partner 1): the coordinator sends its latest checkpoint and the log entries after it to a new or restarted backup. The view manager adds the backup to the view only after it has caught up. The view manager logs view changes to its own WAL before announcing it, so it can recover after a crash. *Currently, removed servers can't rejoin.*
+- Durability (Partner 2): the coordinator and the backups append each entry to a WAL before acknowledging it. Backups take periodic checkpoints and truncate the log before them. A restarted backup loads its checkpoint and replays its WAL.
+- Exactly-once (Partner 2): a duplicate table holding each client's last Seq and reply. It's updated by log entries, so it's replicated to the backups and survives failover. *Currently, a retried CAS that already succeeded can report failure (false negative).*
+- Client cache (Partner 2): the coordinator records which clients cache each key and invalidates them before it acknowledges a write. A client that doesn't ack in time is marked disconnected. Clients clear their cache on a view change or after missing heartbeats.
+- Append and Scan (Partner 2): Append takes the same path as Put/CAS. Scan takes the same path as StrongGet.
 
 ## 3. Correctness testing (Goal 2)
 
@@ -42,13 +44,33 @@ All faults are injected through an in-memory network (`src/transport`). Requests
 
 To check that the tests can actually fail, we temporarily disabled the read lease so the old coordinator answered reads forever. The partition test then failed: the old coordinator answered a read 150 ms after the cut, past its 100 ms lease.
 
-Unit tests cover the transport (each fault type) and the view manager (failure detection, choosing the longest log, never re-adding a removed server).
+Unit tests cover the transport (each fault type), the view manager (failure detection, choosing the longest log, never re-adding a removed server), and the client.
 
 ## 4. Performance evaluation (Goal 2)
 
-Metrics chosen (from the proposal): read latency p50/p99 for a cache hit, a cache miss and StrongGet; cache hit rate; write latency against the number of backups (0/1/2) and against how many agents cache the key; throughput as agents grow from 1 to 64; the failover window (crash to first successful write); and recovery time against log length, with and without checkpoints.
+Metrics: 
+1. Read latency p50/p99 for StrongGet, a cache hit (TODO), and a cache miss (TODO)
+2. Cache hit rate (TODO)
+3. Write latency against the number of backups (0/1/2) and against how many agents cache the key (TODO)
+4. Throughput as agents grow from 1 to 64
+5. The failover window (crash to first successful write)
+6. Recovery time against log length, with and without checkpoints. (TODO)
+7. Checkpoint overhead on throughput at different checkpoint intervals (TODO)
 
-Status: [TODO: benchmark code]. The failover window is already measured in `TestKillCoordinatorDuringWrites` (about 260 ms with a 100 ms heartbeat timeout and a 150 ms promotion wait). Run it with `cd src && go test -v -run TestKillCoordinator ./systest/`.
+Benchmark code status: 
+- 4 metrics implemented in `src/systest/bench_test.go`. Run from `src/`: `go test ./systest -run '^$' -bench . -benchtime 2s`
+- To simulate a network round trip, every message gets a fixed 1 ms delay each way. We used 1 ms because under WSL2, `time.Sleep` can't sleep much less than that.
+- Metrics marked TODO above need Sprint 2 components.
+
+Preliminary results (300 operations each; failover is 5 runs):
+
+| Metric | Result |
+|---|---|
+| Read(StrongGet) latency | p50 3.1 ms, p99 4.1 ms |
+| Write(Put) latency, 0 / 1 / 2 backups | p50 3.0 / 5.8 / 6.1 ms |
+| Throughput, 1 -> 32 -> 64 agents | 162 -> 3,400 -> 4,670 ops/s |
+| Failover window (kill -> first write) | p50 271 ms (lower bound: DeadTimeout + PromotionWait = 250 ms) |
+
 
 ## 5. Demonstration application (Goal 3)
 
@@ -59,7 +81,7 @@ Not started (planned for after Sprint 2). The demo is a planner, two workers and
 | **Partner** | **Main contributions this sprint** |
 |---|---|
 | Mahek Vora | Shared types (`31697fe`), fault-injecting transport (`06214a7`), view manager (`e9fe69e`), coordinator/backup server: normal-case replication (`e021d9e`) and failover, fencing and read lease (`803cc00`), minimal client (`d56f117`), cluster harness and Sprint 1 tests (`cf75678`, `b797653`) |
-| Jieun Kwon | [TODO] |
+| Jieun Kwon | Client unit tests (`68231be`, `4024861`), benchmark code for 4 metrics (`ae99d38`) |
 
 ## 7. Goals for the next sprint
 
@@ -72,7 +94,7 @@ Not started (planned for after Sprint 2). The demo is a planner, two workers and
 | Duplicate table (exactly-once), Append and Scan | Partner 2 |
 | Porcupine linearizability checker | Shared |
 | Passing tests for properties 2, 4, 5, 6, 8, 10 | Shared |
-| Benchmark code producing numbers for at least two varied parameters | Shared |
+| Benchmark code for rest of the metrics | Shared |
 
 ## 8. Risks and questions for course staff
 
