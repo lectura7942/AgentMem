@@ -23,6 +23,9 @@ const (
 	ErrStaleView Err = "ErrStaleView"
 	// ErrLogMismatch: the backup is missing entries before PrevIndex.
 	ErrLogMismatch Err = "ErrLogMismatch"
+	// ErrOldRequest: a delayed copy of a write older than the client's
+	// latest one. It is not applied; the client no longer waits for it.
+	ErrOldRequest Err = "ErrOldRequest"
 )
 
 // View is one configuration chosen by the view manager. View numbers only

@@ -124,15 +124,10 @@ func (s *Server) activate(v common.View) {
 		s.applyCommittedLocked()
 	}
 
-	// Rebuild the latest version of each key, counting uncommitted entries.
-	s.tentVer = make(map[keyID]uint64, len(s.kv))
-	for k, rec := range s.kv {
-		s.tentVer[k] = rec.version
-	}
-	for i := s.applied + 1; i <= s.lastIndex(); i++ {
-		e := s.log[i]
-		s.tentVer[keyID{e.NS, e.Key}] = e.Version
-	}
+	// Rebuild each key's latest version and each client's latest write,
+	// counting uncommitted entries: an entry inherited from the old
+	// coordinator's log may be a write whose client is about to retry it.
+	s.rebuildTentativeLocked()
 
 	s.readyAt = time.Now()
 	if v.Num > 1 { // view 1 has no earlier coordinator to wait out

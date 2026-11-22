@@ -51,6 +51,14 @@ type record struct {
 	version uint64
 }
 
+// dupRecord is a client's latest logged write and its result, so a retry of
+// that write gets the original reply instead of being applied again.
+type dupRecord struct {
+	seq     uint64
+	index   uint64 // log index of the write
+	version uint64 // the key's version after the write (the reply)
+}
+
 type Server struct {
 	mu   sync.Mutex
 	cond *sync.Cond // broadcast on commit, role change, and kill
@@ -72,6 +80,14 @@ type Server struct {
 	kv          map[keyID]record // committed state
 	tentVer     map[keyID]uint64 // coordinator only: latest version including uncommitted entries
 
+	// Duplicate table (exactly-once). dups is built by applying committed
+	// entries, so every replica has it and it survives failover. tentDups is
+	// the coordinator's copy that also counts uncommitted entries, so a retry
+	// that arrives before the original commits waits for it instead of
+	// logging a second entry.
+	dups     map[string]dupRecord
+	tentDups map[string]dupRecord
+
 	// Coordinator only, per backup of the current view.
 	match     map[string]uint64    // highest index known to be on the backup
 	next      map[string]uint64    // next index to send
@@ -88,6 +104,8 @@ func New(name, vm string, ep transport.Endpoint, t common.Timing) *Server {
 		log:       make([]common.Entry, 1),
 		kv:        make(map[keyID]record),
 		tentVer:   make(map[keyID]uint64),
+		dups:      make(map[string]dupRecord),
+		tentDups:  make(map[string]dupRecord),
 		match:     make(map[string]uint64),
 		next:      make(map[string]uint64),
 		confirmed: make(map[string]time.Time),
@@ -205,6 +223,37 @@ func (s *Server) applyCommittedLocked() {
 		s.applied++
 		e := s.log[s.applied]
 		s.kv[keyID{e.NS, e.Key}] = record{value: e.Value, version: e.Version}
+		recordDup(s.dups, e)
+	}
+}
+
+// recordDup notes e as its client's latest write. Seqs only grow per client,
+// so an entry with an older Seq never replaces a newer one.
+func recordDup(t map[string]dupRecord, e common.Entry) {
+	if e.ClientID == "" {
+		return
+	}
+	if old, ok := t[e.ClientID]; ok && old.seq >= e.Seq {
+		return
+	}
+	t[e.ClientID] = dupRecord{seq: e.Seq, index: e.Index, version: e.Version}
+}
+
+// rebuildTentativeLocked recomputes tentVer and tentDups from the committed
+// state plus the uncommitted log entries. Run when becoming coordinator.
+func (s *Server) rebuildTentativeLocked() {
+	s.tentVer = make(map[keyID]uint64, len(s.kv))
+	for k, rec := range s.kv {
+		s.tentVer[k] = rec.version
+	}
+	s.tentDups = make(map[string]dupRecord, len(s.dups))
+	for c, d := range s.dups {
+		s.tentDups[c] = d
+	}
+	for i := s.applied + 1; i <= s.lastIndex(); i++ {
+		e := s.log[i]
+		s.tentVer[keyID{e.NS, e.Key}] = e.Version
+		recordDup(s.tentDups, e)
 	}
 }
 
@@ -214,6 +263,7 @@ func (s *Server) appendLocked(e common.Entry) uint64 {
 	e.View = s.view.Num
 	s.log = append(s.log, e)
 	s.tentVer[keyID{e.NS, e.Key}] = e.Version
+	recordDup(s.tentDups, e)
 	for _, ch := range s.wake {
 		select {
 		case ch <- struct{}{}:
@@ -284,6 +334,35 @@ func (s *Server) checkServingLocked(read bool) common.Err {
 	return common.OK
 }
 
+// checkDupLocked reports whether (client, seq) is a write the coordinator
+// has already logged (ok=true, OK) or one older than the client's latest
+// logged write (ok=true, ErrOldRequest). ok=false means it is new.
+// One table entry per client is enough because a Clerk runs one operation at
+// a time and its Seqs only grow: once a client sends Seq n+1 it has stopped
+// waiting for any reply to Seq n or earlier.
+func (s *Server) checkDupLocked(client string, seq uint64) (common.Err, bool) {
+	d, ok := s.tentDups[client]
+	switch {
+	case client == "" || !ok || seq > d.seq:
+		return common.OK, false
+	case seq == d.seq:
+		return common.OK, true
+	default:
+		return common.ErrOldRequest, true
+	}
+}
+
+// dupReplyLocked waits until the client's logged write is committed and
+// returns its original result. It may still be uncommitted: the first try
+// timed out, or a new coordinator inherited it from the old one's log.
+func (s *Server) dupReplyLocked(client string) (common.Err, uint64) {
+	d := s.tentDups[client]
+	if e := s.waitCommitLocked(d.index); e != common.OK {
+		return e, 0
+	}
+	return common.OK, d.version
+}
+
 // Get serves both Get and StrongGet; the client cache (Sprint 2) is what
 // makes Get different.
 func (s *Server) Get(args *common.GetArgs, reply *common.GetReply) error {
@@ -316,6 +395,12 @@ func (s *Server) Put(args *common.PutArgs, reply *common.PutReply) error {
 	if reply.Err = s.checkServingLocked(false); reply.Err != common.OK {
 		return nil
 	}
+	if d, ok := s.checkDupLocked(args.ClientID, args.Seq); ok {
+		if reply.Err = d; reply.Err == common.OK {
+			reply.Err, reply.Version = s.dupReplyLocked(args.ClientID)
+		}
+		return nil
+	}
 	k := keyID{args.NS, args.Key}
 	ver := s.tentVer[k] + 1
 	idx := s.appendLocked(common.Entry{
@@ -339,6 +424,15 @@ func (s *Server) CAS(args *common.CASArgs, reply *common.CASReply) error {
 	defer s.mu.Unlock()
 	reply.View = s.view.Num
 	if reply.Err = s.checkServingLocked(false); reply.Err != common.OK {
+		return nil
+	}
+	// A logged CAS always swapped, so a retry of one reports Swapped. A CAS
+	// that failed wrote nothing and is just re-run (it is only a read).
+	if d, ok := s.checkDupLocked(args.ClientID, args.Seq); ok {
+		if reply.Err = d; reply.Err == common.OK {
+			reply.Err, reply.Version = s.dupReplyLocked(args.ClientID)
+			reply.Swapped = reply.Err == common.OK
+		}
 		return nil
 	}
 	k := keyID{args.NS, args.Key}

@@ -3,6 +3,7 @@
 // Sprint 1 version: every call goes to the coordinator. The local cache,
 // callback invalidation, Append, Scan and exactly-once retries are Sprint 2
 // work (Partner 2) and build on this Clerk.
+// A Clerk runs one operation at a time. Use one Clerk per agent or goroutine for parallelism.
 package client
 
 import (
@@ -24,6 +25,11 @@ type Clerk struct {
 	ep transport.Endpoint
 	vm string
 	id string
+
+	// opMu makes the clerk run one operation at a time. The server's
+	// duplicate table keeps only each client's latest Seq, so a write with a
+	// newer Seq must never overtake an unfinished older one.
+	opMu sync.Mutex
 
 	mu      sync.Mutex
 	seq     uint64
@@ -68,9 +74,10 @@ func (c *Clerk) refresh() {
 }
 
 // retry runs op against the coordinator until it returns OK or ErrNoKey or
-// the timeout passes. Sprint 1 has no duplicate table yet, so a retried Put
-// may apply twice and a retried CAS that already succeeded may report
-// Swapped=false.
+// the timeout passes. Every attempt reuses the same args, and so the same
+// Seq: the coordinator's duplicate table recognises a retry of a write it
+// already logged and returns the original result instead of applying it
+// again, even when the retry reaches a newly promoted coordinator.
 func (c *Clerk) retry(op func(primary string) (common.Err, error)) (common.Err, error) {
 	deadline := time.Now().Add(c.Timeout)
 	for {
@@ -100,6 +107,8 @@ func (c *Clerk) Get(ns, key string) ([]byte, uint64, error) {
 
 // StrongGet reads a key at the coordinator, skipping any cache.
 func (c *Clerk) StrongGet(ns, key string) ([]byte, uint64, error) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	args := common.GetArgs{NS: ns, Key: key, ClientID: c.id, Seq: c.nextSeq()}
 	var out common.GetReply
 	e, err := c.retry(func(p string) (common.Err, error) {
@@ -121,6 +130,8 @@ func (c *Clerk) StrongGet(ns, key string) ([]byte, uint64, error) {
 
 // Put writes a key and returns its new version.
 func (c *Clerk) Put(ns, key string, value []byte) (uint64, error) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	args := common.PutArgs{NS: ns, Key: key, Value: value, ClientID: c.id, Seq: c.nextSeq()}
 	var out common.PutReply
 	_, err := c.retry(func(p string) (common.Err, error) {
@@ -141,6 +152,8 @@ func (c *Clerk) Put(ns, key string, value []byte) (uint64, error) {
 // key must not exist). It returns whether it swapped and the key's version
 // afterwards.
 func (c *Clerk) CAS(ns, key string, expectedVersion uint64, value []byte) (bool, uint64, error) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	args := common.CASArgs{NS: ns, Key: key, ExpectedVersion: expectedVersion, Value: value, ClientID: c.id, Seq: c.nextSeq()}
 	var out common.CASReply
 	_, err := c.retry(func(p string) (common.Err, error) {
