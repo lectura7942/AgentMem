@@ -19,7 +19,27 @@ import (
 var (
 	ErrNotFound    = errors.New("agentmem: key not found")
 	ErrUnavailable = errors.New("agentmem: no coordinator answered in time")
+	// ErrWrongType: the key is a list and the call needs a plain value (Get,
+	// Put, CAS), or the key is a plain value and the call is Append.
+	ErrWrongType = errors.New("agentmem: key has the wrong type")
 )
+
+// final reports whether the coordinator's answer ends the operation. Any
+// other Err (not coordinator, not ready, timeout) is retried.
+func final(e common.Err) bool {
+	return e == common.OK || e == common.ErrNoKey || e == common.ErrWrongType
+}
+
+// toError converts a final application-level answer into the client's error.
+func toError(e common.Err) error {
+	switch e {
+	case common.ErrNoKey:
+		return ErrNotFound
+	case common.ErrWrongType:
+		return ErrWrongType
+	}
+	return nil
+}
 
 type Clerk struct {
 	ep transport.Endpoint
@@ -73,8 +93,7 @@ func (c *Clerk) refresh() {
 	}
 }
 
-// retry runs op against the coordinator until it returns OK or ErrNoKey or
-// the timeout passes. Every attempt reuses the same args, and so the same
+// retry runs op against the coordinator until it returns a final answer or the timeout passes. Every attempt reuses the same args, and so the same
 // Seq: the coordinator's duplicate table recognises a retry of a write it
 // already logged and returns the original result instead of applying it
 // again, even when the retry reaches a newly promoted coordinator.
@@ -88,7 +107,7 @@ func (c *Clerk) retry(op func(primary string) (common.Err, error)) (common.Err, 
 		}
 		if p != "" {
 			e, err := op(p)
-			if err == nil && (e == common.OK || e == common.ErrNoKey) {
+			if err == nil && final(e) {
 				return e, nil
 			}
 		}
@@ -122,8 +141,8 @@ func (c *Clerk) StrongGet(ns, key string) ([]byte, uint64, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("get %s/%s: %w", ns, key, err)
 	}
-	if e == common.ErrNoKey {
-		return nil, 0, ErrNotFound
+	if err := toError(e); err != nil {
+		return nil, 0, err
 	}
 	return out.Value, out.Version, nil
 }
@@ -134,7 +153,7 @@ func (c *Clerk) Put(ns, key string, value []byte) (uint64, error) {
 	defer c.opMu.Unlock()
 	args := common.PutArgs{NS: ns, Key: key, Value: value, ClientID: c.id, Seq: c.nextSeq()}
 	var out common.PutReply
-	_, err := c.retry(func(p string) (common.Err, error) {
+	e, err := c.retry(func(p string) (common.Err, error) {
 		var reply common.PutReply
 		if err := c.ep.Call(p, "Put", &args, &reply); err != nil {
 			return "", err
@@ -144,6 +163,9 @@ func (c *Clerk) Put(ns, key string, value []byte) (uint64, error) {
 	})
 	if err != nil {
 		return 0, fmt.Errorf("put %s/%s: %w", ns, key, err)
+	}
+	if err := toError(e); err != nil {
+		return 0, err
 	}
 	return out.Version, nil
 }
@@ -156,7 +178,7 @@ func (c *Clerk) CAS(ns, key string, expectedVersion uint64, value []byte) (bool,
 	defer c.opMu.Unlock()
 	args := common.CASArgs{NS: ns, Key: key, ExpectedVersion: expectedVersion, Value: value, ClientID: c.id, Seq: c.nextSeq()}
 	var out common.CASReply
-	_, err := c.retry(func(p string) (common.Err, error) {
+	e, err := c.retry(func(p string) (common.Err, error) {
 		var reply common.CASReply
 		if err := c.ep.Call(p, "CAS", &args, &reply); err != nil {
 			return "", err
@@ -167,5 +189,55 @@ func (c *Clerk) CAS(ns, key string, expectedVersion uint64, value []byte) (bool,
 	if err != nil {
 		return false, 0, fmt.Errorf("cas %s/%s: %w", ns, key, err)
 	}
+	if err := toError(e); err != nil {
+		return false, 0, err
+	}
 	return out.Swapped, out.Version, nil
+}
+
+// Append adds value to the end of the list at key (creating the list if the
+// key does not exist) and returns the item's 1-based index. A retried Append
+// is applied once, so an item never appears twice.
+func (c *Clerk) Append(ns, key string, value []byte) (uint64, error) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	args := common.AppendArgs{NS: ns, Key: key, Value: value, ClientID: c.id, Seq: c.nextSeq()}
+	var out common.AppendReply
+	e, err := c.retry(func(p string) (common.Err, error) {
+		var reply common.AppendReply
+		if err := c.ep.Call(p, "Append", &args, &reply); err != nil {
+			return "", err
+		}
+		out = reply
+		return reply.Err, nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("append %s/%s: %w", ns, key, err)
+	}
+	if err := toError(e); err != nil {
+		return 0, err
+	}
+	return out.Index, nil
+}
+
+// Scan returns every key in ns starting with prefix ("" for all), sorted by
+// key. Like StrongGet it always asks the coordinator. List keys come back
+// with IsList set and their items in Items.
+func (c *Clerk) Scan(ns, prefix string) ([]common.KV, error) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	args := common.ScanArgs{NS: ns, Prefix: prefix, ClientID: c.id, Seq: c.nextSeq()}
+	var out common.ScanReply
+	_, err := c.retry(func(p string) (common.Err, error) {
+		var reply common.ScanReply
+		if err := c.ep.Call(p, "Scan", &args, &reply); err != nil {
+			return "", err
+		}
+		out = reply
+		return reply.Err, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("scan %s/%s: %w", ns, prefix, err)
+	}
+	return out.KVs, nil
 }

@@ -26,6 +26,9 @@ const (
 	// ErrOldRequest: a delayed copy of a write older than the client's
 	// latest one. It is not applied; the client no longer waits for it.
 	ErrOldRequest Err = "ErrOldRequest"
+	// ErrWrongType: the operation needs a plain value but the key is a list
+	// (Get, Put, CAS), or needs a list but the key is a plain value (Append).
+	ErrWrongType Err = "ErrWrongType"
 )
 
 // View is one configuration chosen by the view manager. View numbers only
@@ -64,7 +67,11 @@ func (v View) Members() []string {
 type OpKind uint8
 
 const (
+	// OpSet sets a plain key to Value.
 	OpSet OpKind = iota + 1
+	// OpAppend adds Value as the next item of a list key. Only Append writes
+	// a list key, so its Version is also the item's 1-based index.
+	OpAppend
 )
 
 // Entry is one write in the replicated log. Entries are deterministic: a
@@ -130,6 +137,45 @@ type CASReply struct {
 	Swapped bool
 	Version uint64
 	View    uint64
+}
+
+// AppendArgs adds Value to the list at (NS, Key), creating it if needed.
+type AppendArgs struct {
+	NS, Key  string
+	Value    []byte
+	ClientID string
+	Seq      uint64
+}
+
+// AppendReply: Index is the new item's 1-based position, which is also the
+// list's version.
+type AppendReply struct {
+	Err   Err
+	Index uint64
+	View  uint64
+}
+
+// ScanArgs asks for every key in NS that starts with Prefix ("" for all).
+type ScanArgs struct {
+	NS, Prefix string
+	ClientID   string
+	Seq        uint64
+}
+
+type ScanReply struct {
+	Err  Err
+	KVs  []KV // sorted by key
+	View uint64
+}
+
+// KV is one key returned by Scan. A plain key has Value; a list key has
+// IsList set and its items, in append order, in Items.
+type KV struct {
+	Key     string
+	Value   []byte
+	IsList  bool
+	Items   [][]byte
+	Version uint64
 }
 
 // ---- Coordinator -> backup ----

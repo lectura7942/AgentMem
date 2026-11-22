@@ -15,6 +15,8 @@ package server
 
 import (
 	"errors"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,9 +48,14 @@ func (r role) String() string {
 
 type keyID struct{ ns, key string }
 
+// record is a key's committed state: a plain value, or a list built by Append.
+// A key keeps the type of its first write; writing it as the other type is
+// refused with ErrWrongType, so a list's version always equals its length.
 type record struct {
 	value   []byte
 	version uint64
+	isList  bool
+	items   [][]byte
 }
 
 // dupRecord is a client's latest logged write and its result, so a retry of
@@ -79,6 +86,7 @@ type Server struct {
 	applied     uint64
 	kv          map[keyID]record // committed state
 	tentVer     map[keyID]uint64 // coordinator only: latest version including uncommitted entries
+	tentList    map[keyID]bool   // coordinator only: key is a list, including uncommitted entries
 
 	// Duplicate table (exactly-once). dups is built by applying committed
 	// entries, so every replica has it and it survives failover. tentDups is
@@ -104,7 +112,8 @@ func New(name, vm string, ep transport.Endpoint, t common.Timing) *Server {
 		log:       make([]common.Entry, 1),
 		kv:        make(map[keyID]record),
 		tentVer:   make(map[keyID]uint64),
-		dups:      make(map[string]dupRecord),
+		tentList:  make(map[keyID]bool),
+		dups:     make(map[string]dupRecord),
 		tentDups:  make(map[string]dupRecord),
 		match:     make(map[string]uint64),
 		next:      make(map[string]uint64),
@@ -222,7 +231,17 @@ func (s *Server) applyCommittedLocked() {
 	for s.applied < s.commitIndex {
 		s.applied++
 		e := s.log[s.applied]
-		s.kv[keyID{e.NS, e.Key}] = record{value: e.Value, version: e.Version}
+		k := keyID{e.NS, e.Key}
+		switch e.Kind {
+		case common.OpAppend:
+			rec := s.kv[k]
+			rec.isList = true
+			rec.items = append(rec.items, e.Value)
+			rec.version = e.Version
+			s.kv[k] = rec
+		default:
+			s.kv[k] = record{value: e.Value, version: e.Version}
+		}
 		recordDup(s.dups, e)
 	}
 }
@@ -243,18 +262,31 @@ func recordDup(t map[string]dupRecord, e common.Entry) {
 // state plus the uncommitted log entries. Run when becoming coordinator.
 func (s *Server) rebuildTentativeLocked() {
 	s.tentVer = make(map[keyID]uint64, len(s.kv))
+	s.tentList = make(map[keyID]bool)
 	for k, rec := range s.kv {
 		s.tentVer[k] = rec.version
+		if rec.isList {
+			s.tentList[k] = true
+		}
 	}
 	s.tentDups = make(map[string]dupRecord, len(s.dups))
 	for c, d := range s.dups {
 		s.tentDups[c] = d
 	}
 	for i := s.applied + 1; i <= s.lastIndex(); i++ {
-		e := s.log[i]
-		s.tentVer[keyID{e.NS, e.Key}] = e.Version
-		recordDup(s.tentDups, e)
+		s.noteTentativeLocked(s.log[i])
 	}
+}
+
+// noteTentativeLocked updates the coordinator's view of the latest state,
+// including uncommitted entries, with e.
+func (s *Server) noteTentativeLocked(e common.Entry) {
+	k := keyID{e.NS, e.Key}
+	s.tentVer[k] = e.Version
+	if e.Kind == common.OpAppend {
+		s.tentList[k] = true
+	}
+	recordDup(s.tentDups, e)
 }
 
 // appendLocked adds a new entry at the end of the coordinator's log.
@@ -262,8 +294,7 @@ func (s *Server) appendLocked(e common.Entry) uint64 {
 	e.Index = s.lastIndex() + 1
 	e.View = s.view.Num
 	s.log = append(s.log, e)
-	s.tentVer[keyID{e.NS, e.Key}] = e.Version
-	recordDup(s.tentDups, e)
+	s.noteTentativeLocked(e)
 	for _, ch := range s.wake {
 		select {
 		case ch <- struct{}{}:
@@ -363,6 +394,21 @@ func (s *Server) dupReplyLocked(client string) (common.Err, uint64) {
 	return common.OK, d.version
 }
 
+// refuseLocked answers a write that the coordinator decided not to log (a
+// failed CAS, or a key of the wrong type) and returns why, or the error that
+// stopped it. Refusing is a read of the key's state, so it needs the read
+// lease, and it waits until every entry the decision saw is committed:
+// otherwise a client could see state that a failover later loses.
+func (s *Server) refuseLocked(why common.Err) common.Err {
+	if e := s.checkServingLocked(true); e != common.OK {
+		return e
+	}
+	if e := s.waitCommitLocked(s.lastIndex()); e != common.OK {
+		return e
+	}
+	return why
+}
+
 // Get serves both Get and StrongGet; the client cache (Sprint 2) is what
 // makes Get different.
 func (s *Server) Get(args *common.GetArgs, reply *common.GetReply) error {
@@ -378,6 +424,10 @@ func (s *Server) Get(args *common.GetArgs, reply *common.GetReply) error {
 	rec, ok := s.kv[keyID{args.NS, args.Key}]
 	if !ok {
 		reply.Err = common.ErrNoKey
+		return nil
+	}
+	if rec.isList {
+		reply.Err = common.ErrWrongType // read lists with Scan
 		return nil
 	}
 	reply.Value = append([]byte(nil), rec.value...)
@@ -402,6 +452,10 @@ func (s *Server) Put(args *common.PutArgs, reply *common.PutReply) error {
 		return nil
 	}
 	k := keyID{args.NS, args.Key}
+	if s.tentList[k] {
+		reply.Err = s.refuseLocked(common.ErrWrongType)
+		return nil
+	}
 	ver := s.tentVer[k] + 1
 	idx := s.appendLocked(common.Entry{
 		Kind: common.OpSet, NS: args.NS, Key: args.Key, Value: args.Value,
@@ -436,13 +490,13 @@ func (s *Server) CAS(args *common.CASArgs, reply *common.CASReply) error {
 		return nil
 	}
 	k := keyID{args.NS, args.Key}
+	if s.tentList[k] {
+		reply.Err = s.refuseLocked(common.ErrWrongType)
+		return nil
+	}
 	cur := s.tentVer[k]
 	if cur != args.ExpectedVersion {
-		// A failed CAS is a read, so it needs the lease too.
-		if reply.Err = s.checkServingLocked(true); reply.Err != common.OK {
-			return nil
-		}
-		if reply.Err = s.waitCommitLocked(s.lastIndex()); reply.Err == common.OK {
+		if reply.Err = s.refuseLocked(common.OK); reply.Err == common.OK {
 			reply.Version = cur
 		}
 		return nil
@@ -455,5 +509,70 @@ func (s *Server) CAS(args *common.CASArgs, reply *common.CASReply) error {
 		reply.Swapped = true
 		reply.Version = cur + 1
 	}
+	return nil
+}
+
+// Append adds an item to a list key. It takes the same path as Put: one log
+// entry, the duplicate table for retries, and a reply only once committed.
+func (s *Server) Append(args *common.AppendArgs, reply *common.AppendReply) error {
+	if s.dead.Load() {
+		return errDead
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reply.View = s.view.Num
+	if reply.Err = s.checkServingLocked(false); reply.Err != common.OK {
+		return nil
+	}
+	if d, ok := s.checkDupLocked(args.ClientID, args.Seq); ok {
+		if reply.Err = d; reply.Err == common.OK {
+			reply.Err, reply.Index = s.dupReplyLocked(args.ClientID)
+		}
+		return nil
+	}
+	k := keyID{args.NS, args.Key}
+	if s.tentVer[k] > 0 && !s.tentList[k] {
+		reply.Err = s.refuseLocked(common.ErrWrongType)
+		return nil
+	}
+	idx := s.tentVer[k] + 1 // only appends write a list, so version == length
+	logIdx := s.appendLocked(common.Entry{
+		Kind: common.OpAppend, NS: args.NS, Key: args.Key, Value: args.Value,
+		Version: idx, ClientID: args.ClientID, Seq: args.Seq,
+	})
+	if reply.Err = s.waitCommitLocked(logIdx); reply.Err == common.OK {
+		reply.Index = idx
+	}
+	return nil
+}
+
+// Scan returns every committed key in a namespace that starts with a prefix,
+// sorted by key. Like StrongGet it is served only by the coordinator under a
+// valid read lease, so it is never stale.
+func (s *Server) Scan(args *common.ScanArgs, reply *common.ScanReply) error {
+	if s.dead.Load() {
+		return errDead
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reply.View = s.view.Num
+	if reply.Err = s.checkServingLocked(true); reply.Err != common.OK {
+		return nil
+	}
+	for k, rec := range s.kv {
+		if k.ns != args.NS || !strings.HasPrefix(k.key, args.Prefix) {
+			continue
+		}
+		kv := common.KV{Key: k.key, Version: rec.version, IsList: rec.isList}
+		if rec.isList {
+			// Copy the slice header: the reply is encoded after s.mu is
+			// released, while later appends may reuse the backing array.
+			kv.Items = append([][]byte(nil), rec.items...)
+		} else {
+			kv.Value = append([]byte(nil), rec.value...)
+		}
+		reply.KVs = append(reply.KVs, kv)
+	}
+	sort.Slice(reply.KVs, func(i, j int) bool { return reply.KVs[i].Key < reply.KVs[j].Key })
 	return nil
 }
