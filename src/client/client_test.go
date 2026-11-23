@@ -417,3 +417,149 @@ func TestSeqStableAcrossRetries(t *testing.T) {
 		}
 	}
 }
+
+// === Cache and invalidation ===
+
+// cachingS1 answers Get with the current value and version of one key and counts the Gets.
+// It also records whether each Get asked to be registered as a cacher
+type cachingS1 struct {
+	mux     sync.Mutex
+	value   string
+	version uint64
+	gets    int
+	cache   []bool
+	// beforeReply, if set, runs after the value is read but before the reply returns,
+	// so a test can deliver an invalidation while a Get reply is in flight
+	beforeReply func()
+}
+
+func (s *cachingS1) set(value string, version uint64) {
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	s.value, s.version = value, version
+}
+
+func (s *cachingS1) handler() handler {
+	return func(method string, args, reply any) error {
+		switch r := reply.(type) {
+		case *common.GetReply:
+			s.mux.Lock()
+			s.gets++
+			s.cache = append(s.cache, args.(*common.GetArgs).Cache)
+			r.Err, r.Value, r.Version = common.OK, []byte(s.value), s.version
+			hook := s.beforeReply
+			s.mux.Unlock()
+			if hook != nil {
+				hook()
+			}
+		case *common.PutReply:
+			s.mux.Lock()
+			s.version++
+			s.value = string(args.(*common.PutArgs).Value)
+			r.Err, r.Version = common.OK, s.version
+			s.mux.Unlock()
+		}
+		return nil
+	}
+}
+
+func (s *cachingS1) getCount() int {
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	return s.gets
+}
+
+func newCachingClerk(t *testing.T) (*Clerk, *cachingS1) {
+	t.Helper()
+	f := newFake()
+	f.handle("vm", fixedViewVM("s1"))
+	s1 := &cachingS1{value: "2000", version: 1}
+	f.handle("s1", s1.handler())
+	return newTestClerk(f), s1
+}
+
+func mustGet(t *testing.T, ck *Clerk, want string, wantVer uint64) {
+	t.Helper()
+	val, ver, err := ck.Get("notes", "budget")
+	if err != nil || string(val) != want || ver != wantVer {
+		t.Fatalf("Get = %q, %d, %v; want %q, %d, nil", val, ver, err, want, wantVer)
+	}
+}
+
+// The second Get is served from the cache without asking the coordinator,
+// and the first one asks the coordinator to register the clerk as a cacher
+func TestGetCachesValue(t *testing.T) {
+	ck, s1 := newCachingClerk(t)
+	mustGet(t, ck, "2000", 1)
+	mustGet(t, ck, "2000", 1)
+	if n := s1.getCount(); n != 1 {
+		t.Fatalf("coordinator got %d Gets; want 1 (second Get is a cache hit)", n)
+	}
+	if !s1.cache[0] {
+		t.Fatalf("cached Get sent Cache=false; the coordinator would never invalidate it")
+	}
+	if hits, misses := ck.CacheStats(); hits != 1 || misses != 1 {
+		t.Fatalf("CacheStats = %d hits, %d misses; want 1, 1", hits, misses)
+	}
+}
+
+// StrongGet always asks the coordinator and doesn't register as a cacher
+func TestStrongGetSkipsCache(t *testing.T) {
+	ck, s1 := newCachingClerk(t)
+	mustGet(t, ck, "2000", 1)
+	if _, _, err := ck.StrongGet("notes", "budget"); err != nil {
+		t.Fatalf("StrongGet: %v", err)
+	}
+	if n := s1.getCount(); n != 2 {
+		t.Fatalf("coordinator got %d Gets; want 2 (StrongGet skips the cache)", n)
+	}
+	if s1.cache[1] {
+		t.Fatalf("StrongGet sent Cache=true")
+	}
+}
+
+// After Invalidate, the next Get goes to the coordinator and sees the new value
+func TestInvalidateForcesMiss(t *testing.T) {
+	ck, s1 := newCachingClerk(t)
+	mustGet(t, ck, "2000", 1)
+	s1.set("1500", 2)
+	if err := ck.Invalidate(&common.InvalidateArgs{NS: "notes", Key: "budget", Version: 2}, &common.InvalidateReply{}); err != nil {
+		t.Fatalf("Invalidate: %v", err)
+	}
+	mustGet(t, ck, "1500", 2)
+	if n := s1.getCount(); n != 2 {
+		t.Fatalf("coordinator got %d Gets; want 2", n)
+	}
+}
+
+// An invalidation can overtake a Get reply that carries the old value.
+// The Get still returns that value, but it must not be cached, or it would be served after the write was acknowledged
+func TestLateReplyNotCached(t *testing.T) {
+	ck, s1 := newCachingClerk(t)
+	first := true
+	s1.beforeReply = func() {
+		if first {
+			first = false
+			s1.set("1500", 2)
+			ck.Invalidate(&common.InvalidateArgs{NS: "notes", Key: "budget", Version: 2}, &common.InvalidateReply{})
+		}
+	}
+	mustGet(t, ck, "2000", 1) // the in-flight reply, read before the write
+	mustGet(t, ck, "1500", 2) // must not come from the cache
+	if n := s1.getCount(); n != 2 {
+		t.Fatalf("coordinator got %d Gets; want 2 (the late reply must not be cached)", n)
+	}
+}
+
+// A clerk's own Put drops its cached copy, without waiting for an invalidation
+func TestOwnWriteDropsCache(t *testing.T) {
+	ck, s1 := newCachingClerk(t)
+	mustGet(t, ck, "2000", 1)
+	if _, err := ck.Put("notes", "budget", []byte("1500")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	mustGet(t, ck, "1500", 2)
+	if n := s1.getCount(); n != 2 {
+		t.Fatalf("coordinator got %d Gets; want 2", n)
+	}
+}

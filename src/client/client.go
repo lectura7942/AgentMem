@@ -1,8 +1,13 @@
 // Package client is the library agents link against to use AgentMem.
 //
-// Sprint 1 version: every call goes to the coordinator. The local cache,
-// callback invalidation, Append, Scan and exactly-once retries are Sprint 2
-// work (Partner 2) and build on this Clerk.
+// Get is served from a local cache when the key is cached. The coordinator
+// records which clients cache which keys and calls Invalidate on them before
+// it acknowledges a write to the key. Writes, CAS, Append, Scan and StrongGet
+// always go to the coordinator.
+//
+// A Clerk is also a network node: register it under its ID so the
+// coordinator can call Invalidate.
+//
 // A Clerk runs one operation at a time. Use one Clerk per agent or goroutine for parallelism.
 package client
 
@@ -51,9 +56,20 @@ type Clerk struct {
 	// newer Seq must never overtake an unfinished older one.
 	opMu sync.Mutex
 
+	// mu guards everything below. Invalidate takes only mu, never opMu: the
+	// coordinator may invalidate this client while one of its own writes is
+	// waiting for that same invalidation round.
 	mu      sync.Mutex
 	seq     uint64
 	primary string // last known coordinator
+
+	cache map[cacheKey]cached
+	// minVersion is the newest version each key was invalidated to. A Get
+	// reply older than that arrived after the invalidation and is stale, so
+	// it is returned but not cached.
+	minVersion map[cacheKey]uint64
+	hits       uint64
+	misses     uint64
 
 	// Timeout bounds one operation, including all retries.
 	Timeout time.Duration
@@ -64,7 +80,19 @@ type Clerk struct {
 // New returns a clerk with the given unique client ID that finds the
 // coordinator through the view manager vm.
 func New(ep transport.Endpoint, vm, id string) *Clerk {
-	return &Clerk{ep: ep, vm: vm, id: id, Timeout: 5 * time.Second, RetryInterval: 10 * time.Millisecond}
+	return &Clerk{
+		ep: ep, vm: vm, id: id,
+		cache:      make(map[cacheKey]cached),
+		minVersion: make(map[cacheKey]uint64),
+		Timeout:    5 * time.Second, RetryInterval: 10 * time.Millisecond,
+	}
+}
+
+type cacheKey struct{ ns, key string }
+
+type cached struct {
+	value   []byte
+	version uint64
 }
 
 func (c *Clerk) ID() string { return c.id }
@@ -119,16 +147,69 @@ func (c *Clerk) retry(op func(primary string) (common.Err, error)) (common.Err, 
 	}
 }
 
-// Get reads a key. TODO(Partner 2): serve from the local cache when valid.
+// Get reads a key from the local cache, or on a miss from the coordinator,
+// which then records this client as caching the key.
 func (c *Clerk) Get(ns, key string) ([]byte, uint64, error) {
-	return c.StrongGet(ns, key)
+	k := cacheKey{ns, key}
+	c.mu.Lock()
+	if e, ok := c.cache[k]; ok {
+		c.hits++
+		c.mu.Unlock()
+		return append([]byte(nil), e.value...), e.version, nil
+	}
+	c.misses++
+	c.mu.Unlock()
+
+	val, ver, err := c.get(ns, key, true)
+	if err != nil {
+		return nil, 0, err
+	}
+	c.mu.Lock()
+	if ver >= c.minVersion[k] {
+		c.cache[k] = cached{value: append([]byte(nil), val...), version: ver}
+	}
+	c.mu.Unlock()
+	return val, ver, nil
 }
 
 // StrongGet reads a key at the coordinator, skipping any cache.
 func (c *Clerk) StrongGet(ns, key string) ([]byte, uint64, error) {
+	return c.get(ns, key, false)
+}
+
+// Invalidate is called by the coordinator before it acknowledges a write to
+// a key this client caches.
+func (c *Clerk) Invalidate(args *common.InvalidateArgs, reply *common.InvalidateReply) error {
+	c.dropCached(args.NS, args.Key, args.Version)
+	return nil
+}
+
+// dropCached removes a key from the cache and refuses to cache any version
+// of it older than version from now on.
+func (c *Clerk) dropCached(ns, key string, version uint64) {
+	k := cacheKey{ns, key}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.cache, k)
+	if version > c.minVersion[k] {
+		c.minVersion[k] = version
+	}
+}
+
+// CacheStats returns how many Gets were served from the cache and how many
+// went to the coordinator.
+func (c *Clerk) CacheStats() (hits, misses uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits, c.misses
+}
+
+// get reads a key at the coordinator. cache asks it to record this client
+// as caching the key.
+func (c *Clerk) get(ns, key string, cache bool) ([]byte, uint64, error) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	args := common.GetArgs{NS: ns, Key: key, ClientID: c.id, Seq: c.nextSeq()}
+	args := common.GetArgs{NS: ns, Key: key, ClientID: c.id, Seq: c.nextSeq(), Cache: cache}
 	var out common.GetReply
 	e, err := c.retry(func(p string) (common.Err, error) {
 		var reply common.GetReply
@@ -167,6 +248,7 @@ func (c *Clerk) Put(ns, key string, value []byte) (uint64, error) {
 	if err := toError(e); err != nil {
 		return 0, err
 	}
+	c.dropCached(ns, key, out.Version)
 	return out.Version, nil
 }
 
@@ -192,6 +274,8 @@ func (c *Clerk) CAS(ns, key string, expectedVersion uint64, value []byte) (bool,
 	if err := toError(e); err != nil {
 		return false, 0, err
 	}
+	// Swapped or not, the key is now at out.Version; an older copy is stale.
+	c.dropCached(ns, key, out.Version)
 	return out.Swapped, out.Version, nil
 }
 

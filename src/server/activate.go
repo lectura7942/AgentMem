@@ -106,6 +106,10 @@ func (s *Server) activate(v common.View) {
 		}
 	}
 
+	// Caches from earlier views are cleared by their clients, so start with
+	// an empty callback table (and don't invalidate for a stale one).
+	s.resetCallbacksLocked()
+
 	s.match = make(map[string]uint64)
 	s.next = make(map[string]uint64)
 	s.confirmed = make(map[string]time.Time)

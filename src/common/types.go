@@ -95,10 +95,14 @@ func (e Entry) SameAs(o Entry) bool {
 
 // ---- Client -> coordinator ----
 
+// GetArgs: Cache is set by a cached Get. The coordinator then records the
+// client as caching the key and invalidates it before acknowledging the next
+// write to the key. StrongGet leaves it false.
 type GetArgs struct {
 	NS, Key  string
 	ClientID string
 	Seq      uint64
+	Cache    bool
 }
 
 type GetReply struct {
@@ -178,6 +182,17 @@ type KV struct {
 	Version uint64
 }
 
+// ---- Coordinator -> client ----
+
+// InvalidateArgs tells a client that (NS, Key) changed to Version, so it must
+// drop its cached copy and must not cache any older version it receives late.
+type InvalidateArgs struct {
+	NS, Key string
+	Version uint64
+}
+
+type InvalidateReply struct{}
+
 // ---- Coordinator -> backup ----
 
 // ReplicateArgs carries log entries (possibly none, as a heartbeat) from the
@@ -254,6 +269,10 @@ type Timing struct {
 	// WriteTimeout: how long the coordinator waits for a write to commit
 	// before telling the client to retry.
 	WriteTimeout time.Duration
+	// InvalidateTimeout: how long the coordinator keeps trying to invalidate
+	// a client's cached copy before marking the client disconnected and
+	// acknowledging the write anyway.
+	InvalidateTimeout time.Duration
 }
 
 func DefaultTiming() Timing {
@@ -264,5 +283,6 @@ func DefaultTiming() Timing {
 		LeaseTimeout:      100 * time.Millisecond,
 		PromotionWait:     150 * time.Millisecond,
 		WriteTimeout:      500 * time.Millisecond,
+		InvalidateTimeout: 100 * time.Millisecond,
 	}
 }

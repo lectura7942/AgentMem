@@ -62,9 +62,12 @@ func (c *Cluster) Shutdown() {
 	}
 }
 
-// Clerk returns a client with the given ID.
+// Clerk returns a client with the given ID, registered on the network so the
+// coordinator can call Invalidate on it.
 func (c *Cluster) Clerk(id string) *client.Clerk {
-	return client.New(c.Net.Endpoint(id), vmName, id)
+	ck := client.New(c.Net.Endpoint(id), vmName, id)
+	c.Net.AddNode(id, ck)
+	return ck
 }
 
 // Kill crash-stops a server.

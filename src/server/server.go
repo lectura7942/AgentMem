@@ -96,6 +96,11 @@ type Server struct {
 	dups     map[string]dupRecord
 	tentDups map[string]dupRecord
 
+	// Coordinator only: callback invalidation of client caches (cache.go).
+	cachers      map[keyID]map[string]bool // clients caching each key
+	invalidating map[uint64]bool           // log indexes whose invalidation round is running
+	disconnected map[string]bool           // clients that missed an invalidation
+
 	// Coordinator only, per backup of the current view.
 	match     map[string]uint64    // highest index known to be on the backup
 	next      map[string]uint64    // next index to send
@@ -105,20 +110,23 @@ type Server struct {
 
 func New(name, vm string, ep transport.Endpoint, t common.Timing) *Server {
 	s := &Server{
-		name:      name,
-		vm:        vm,
-		ep:        ep,
-		t:         t,
-		log:       make([]common.Entry, 1),
-		kv:        make(map[keyID]record),
-		tentVer:   make(map[keyID]uint64),
-		tentList:  make(map[keyID]bool),
-		dups:     make(map[string]dupRecord),
-		tentDups:  make(map[string]dupRecord),
-		match:     make(map[string]uint64),
-		next:      make(map[string]uint64),
-		confirmed: make(map[string]time.Time),
-		wake:      make(map[string]chan struct{}),
+		name:         name,
+		vm:           vm,
+		ep:           ep,
+		t:            t,
+		log:          make([]common.Entry, 1),
+		kv:           make(map[keyID]record),
+		tentVer:      make(map[keyID]uint64),
+		tentList:     make(map[keyID]bool),
+		dups:         make(map[string]dupRecord),
+		tentDups:     make(map[string]dupRecord),
+		cachers:      make(map[keyID]map[string]bool),
+		invalidating: make(map[uint64]bool),
+		disconnected: make(map[string]bool),
+		match:        make(map[string]uint64),
+		next:         make(map[string]uint64),
+		confirmed:    make(map[string]time.Time),
+		wake:         make(map[string]chan struct{}),
 	}
 	s.cond = sync.NewCond(&s.mu)
 	return s
@@ -243,6 +251,9 @@ func (s *Server) applyCommittedLocked() {
 			s.kv[k] = record{value: e.Value, version: e.Version}
 		}
 		recordDup(s.dups, e)
+		if s.role == rolePrimary {
+			s.startInvalidationLocked(e)
+		}
 	}
 }
 
@@ -388,7 +399,7 @@ func (s *Server) checkDupLocked(client string, seq uint64) (common.Err, bool) {
 // timed out, or a new coordinator inherited it from the old one's log.
 func (s *Server) dupReplyLocked(client string) (common.Err, uint64) {
 	d := s.tentDups[client]
-	if e := s.waitCommitLocked(d.index); e != common.OK {
+	if e := s.waitAckLocked(d.index); e != common.OK {
 		return e, 0
 	}
 	return common.OK, d.version
@@ -409,8 +420,9 @@ func (s *Server) refuseLocked(why common.Err) common.Err {
 	return why
 }
 
-// Get serves both Get and StrongGet; the client cache (Sprint 2) is what
-// makes Get different.
+// Get serves both Get and StrongGet. A cached Get (args.Cache) also records
+// the client as caching the key, so the next write to it invalidates the
+// client before it is acknowledged.
 func (s *Server) Get(args *common.GetArgs, reply *common.GetReply) error {
 	if s.dead.Load() {
 		return errDead
@@ -429,6 +441,9 @@ func (s *Server) Get(args *common.GetArgs, reply *common.GetReply) error {
 	if rec.isList {
 		reply.Err = common.ErrWrongType // read lists with Scan
 		return nil
+	}
+	if args.Cache {
+		s.addCacherLocked(keyID{args.NS, args.Key}, args.ClientID)
 	}
 	reply.Value = append([]byte(nil), rec.value...)
 	reply.Version = rec.version
@@ -461,7 +476,7 @@ func (s *Server) Put(args *common.PutArgs, reply *common.PutReply) error {
 		Kind: common.OpSet, NS: args.NS, Key: args.Key, Value: args.Value,
 		Version: ver, ClientID: args.ClientID, Seq: args.Seq,
 	})
-	if reply.Err = s.waitCommitLocked(idx); reply.Err == common.OK {
+	if reply.Err = s.waitAckLocked(idx); reply.Err == common.OK {
 		reply.Version = ver
 	}
 	return nil
@@ -505,7 +520,7 @@ func (s *Server) CAS(args *common.CASArgs, reply *common.CASReply) error {
 		Kind: common.OpSet, NS: args.NS, Key: args.Key, Value: args.Value,
 		Version: cur + 1, ClientID: args.ClientID, Seq: args.Seq,
 	})
-	if reply.Err = s.waitCommitLocked(idx); reply.Err == common.OK {
+	if reply.Err = s.waitAckLocked(idx); reply.Err == common.OK {
 		reply.Swapped = true
 		reply.Version = cur + 1
 	}
@@ -540,7 +555,7 @@ func (s *Server) Append(args *common.AppendArgs, reply *common.AppendReply) erro
 		Kind: common.OpAppend, NS: args.NS, Key: args.Key, Value: args.Value,
 		Version: idx, ClientID: args.ClientID, Seq: args.Seq,
 	})
-	if reply.Err = s.waitCommitLocked(logIdx); reply.Err == common.OK {
+	if reply.Err = s.waitAckLocked(logIdx); reply.Err == common.OK {
 		reply.Index = idx
 	}
 	return nil
