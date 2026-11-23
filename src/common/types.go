@@ -2,7 +2,10 @@
 // manager and client library: views, log entries, RPC messages and timing.
 package common
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // Err is the application-level result of an RPC. Transport failures are
 // reported separately as a Go error from transport.Endpoint.Call.
@@ -269,7 +272,10 @@ type GetViewReply struct {
 }
 
 // Timing collects every timeout in the system. The safety argument needs
-// PromotionWait > LeaseTimeout (plus a margin for clock drift).
+// PromotionWait > LeaseTimeout + CacheLease (plus a margin for clock drift):
+// the old coordinator renews client cache leases until its own read lease
+// runs out, and a client then serves its cache for up to one more CacheLease.
+// Check reports whether a Timing satisfies this.
 type Timing struct {
 	// PingInterval: how often servers ping the view manager and the view
 	// manager checks for dead servers.
@@ -283,7 +289,8 @@ type Timing struct {
 	// confirmed its view within this window.
 	LeaseTimeout time.Duration
 	// PromotionWait: a newly promoted coordinator answers nothing for this
-	// long, so the old coordinator's read lease has expired first.
+	// long, so the old coordinator's read lease and every client cache lease
+	// it renewed have expired first.
 	PromotionWait time.Duration
 	// WriteTimeout: how long the coordinator waits for a write to commit
 	// before telling the client to retry.
@@ -307,10 +314,20 @@ func DefaultTiming() Timing {
 		DeadTimeout:       100 * time.Millisecond,
 		ReplicateInterval: 10 * time.Millisecond,
 		LeaseTimeout:      100 * time.Millisecond,
-		PromotionWait:     150 * time.Millisecond,
+		PromotionWait:     250 * time.Millisecond, // LeaseTimeout + CacheLease + 50 ms drift margin
 		WriteTimeout:      500 * time.Millisecond,
 		InvalidateTimeout: 100 * time.Millisecond,
 		CacheLease:        100 * time.Millisecond,
 		KeepAliveInterval: 20 * time.Millisecond,
 	}
+}
+
+// Check reports an error if t breaks a timing assumption the safety
+// argument relies on (see Timing).
+func (t Timing) Check() error {
+	if t.PromotionWait <= t.LeaseTimeout+t.CacheLease {
+		return fmt.Errorf("timing: PromotionWait %v must exceed LeaseTimeout %v + CacheLease %v",
+			t.PromotionWait, t.LeaseTimeout, t.CacheLease)
+	}
+	return nil
 }

@@ -23,6 +23,14 @@ import (
 //     activation, and the new coordinator answers nothing until
 //     PromotionWait > LeaseTimeout after activation, so the two never answer
 //     at the same time.
+//  5. Client caches (property 6): the old coordinator renews a client's
+//     cache lease (KeepAlive, cached Get) only while its own read lease is
+//     valid, so before activation + LeaseTimeout. The client's lease runs
+//     CacheLease from the renewal's send time, which is no later. So every
+//     lease granted in the old view has ended by activation + LeaseTimeout +
+//     CacheLease < activation + PromotionWait, before the new coordinator
+//     acknowledges anything. Leases granted later come from the new view,
+//     and a client that sees a newer view clears its cache first.
 
 // activate turns a promoted backup into a working coordinator for view v.
 func (s *Server) activate(v common.View) {

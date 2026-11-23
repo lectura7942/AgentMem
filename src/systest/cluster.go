@@ -34,10 +34,19 @@ type Cluster struct {
 // first coordinator. Everything is killed when the test ends.
 func NewCluster(t testing.TB, n int, seed int64) *Cluster {
 	t.Helper()
+	return NewClusterWithTiming(t, n, seed, common.DefaultTiming())
+}
+
+// NewClusterWithTiming is NewCluster with custom timeouts.
+func NewClusterWithTiming(t testing.TB, n int, seed int64, timing common.Timing) *Cluster {
+	t.Helper()
+	if err := timing.Check(); err != nil {
+		t.Fatalf("unsafe cluster timing: %v", err)
+	}
 	c := &Cluster{
 		t:       t,
 		Net:     transport.NewNetwork(seed),
-		Timing:  common.DefaultTiming(),
+		Timing:  timing,
 		Servers: make(map[string]*server.Server),
 	}
 	c.Net.SetTimeout(50 * time.Millisecond)

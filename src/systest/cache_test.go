@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"agentmem/client"
+	"agentmem/common"
 )
 
 // === Invalidation before ack (property 4) ===
@@ -237,4 +238,114 @@ func TestDisconnectedCacherClearsOnReconnect(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	t.Logf("reconnected agent dropped its stale copy %v after the partition healed", time.Since(healed))
+}
+
+// === Cache reset on view change (property 6) ===
+
+// The coordinator is cut off from the view manager and the backups, but its agents can still reach it. It keeps
+// renewing their cache leases until its own read lease runs out, and each agent then serves its cache for up to one
+// more CacheLease. Meanwhile a new coordinator takes over and a write changes the cached key. No agent may serve its
+// old-view copy once that write is acknowledged.
+//
+// Failure detection is made fast (DeadTimeout 20 ms) so the new coordinator is ready as early as possible: the test
+// then depends only on PromotionWait covering LeaseTimeout + CacheLease, not on the default DeadTimeout's slack
+func TestCacheResetOnViewChange(t *testing.T) {
+	timing := common.DefaultTiming()
+	timing.PingInterval = 5 * time.Millisecond
+	timing.DeadTimeout = 20 * time.Millisecond
+	// Renew leases often, so agents hold them as long after the cut as the design allows
+	timing.ReplicateInterval = 2 * time.Millisecond
+	timing.KeepAliveInterval = 2 * time.Millisecond
+	c := NewClusterWithTiming(t, 3, 24, timing)
+	c.WaitServing(2 * time.Second)
+	v0 := c.View()
+	old := v0.Primary
+
+	writer := c.Clerk("planner")
+	if _, err := writer.Put("notes", "budget", []byte("1")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	const nReaders = 4
+	readers := make([]*client.Clerk, nReaders)
+	ids := []string{old}
+	for i := range readers {
+		readers[i] = c.Clerk(fmt.Sprintf("r%d", i))
+		readers[i].Timeout = 30 * time.Millisecond // fail fast once the old coordinator stops answering
+		ids = append(ids, readers[i].ID())
+		if _, _, err := readers[i].Get("notes", "budget"); err != nil {
+			t.Fatalf("reader %d Get: %v", i, err)
+		}
+	}
+
+	// The old coordinator and its agents on one side; the view manager, backups and writer on the other
+	c.Net.Partition(ids)
+	cut := time.Now()
+
+	type read struct {
+		start   time.Time
+		version uint64
+		err     error
+	}
+	var mu sync.Mutex
+	var reads []read
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for _, r := range readers {
+		wg.Add(1)
+		go func(r *client.Clerk) {
+			defer wg.Done()
+			for !stop.Load() {
+				start := time.Now()
+				_, ver, err := r.Get("notes", "budget")
+				mu.Lock()
+				reads = append(reads, read{start, ver, err})
+				mu.Unlock()
+			}
+		}(r)
+	}
+
+	// The writer follows the view manager to the new coordinator; this Put is acknowledged as soon as it is ready
+	if _, err := writer.Put("notes", "budget", []byte("2")); err != nil {
+		t.Fatalf("Put on the new coordinator: %v", err)
+	}
+	acked := time.Now()
+	if v := c.View(); v.Primary == old || v.Num <= v0.Num {
+		t.Fatalf("write acknowledged but the view is still %+v", v)
+	}
+	time.Sleep(c.Timing.CacheLease + 100*time.Millisecond)
+	stop.Store(true)
+	wg.Wait()
+
+	oldServed, after := 0, 0
+	var lastOld time.Time
+	for _, rd := range reads {
+		if rd.err != nil || rd.version >= 2 {
+			continue
+		}
+		if rd.start.After(acked) {
+			t.Fatalf("property 6: an agent served version %d from the old view %v after the new coordinator acknowledged version 2",
+				rd.version, rd.start.Sub(acked))
+		}
+		oldServed++
+		if rd.start.After(cut) {
+			after++
+		}
+		if rd.start.After(lastOld) {
+			lastOld = rd.start
+		}
+	}
+	if after == 0 {
+		t.Fatalf("agents served nothing from their caches after the partition; the test exercised nothing")
+	}
+
+	// After the partition heals, agents find the new coordinator, clear their old-view caches and read version 2
+	c.Net.Heal()
+	for i, r := range readers {
+		r.Timeout = 2 * time.Second
+		if _, ver, err := r.Get("notes", "budget"); err != nil || ver != 2 {
+			t.Fatalf("reader %d after heal: version %d, %v; want 2", i, ver, err)
+		}
+	}
+	t.Logf("agents served the old view %d times after the cut, the last %v after it; the new coordinator acknowledged a write %v after the cut",
+		after, lastOld.Sub(cut), acked.Sub(cut))
 }
