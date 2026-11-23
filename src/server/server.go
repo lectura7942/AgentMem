@@ -15,6 +15,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -106,9 +107,55 @@ type Server struct {
 	next      map[string]uint64    // next index to send
 	confirmed map[string]time.Time // send time of the latest Replicate the backup accepted in this view
 	wake      map[string]chan struct{}
+
+	// Durability (storage.go). wal is nil for an in-memory server, and is
+	// closed and set to nil by Kill, so a killed server never writes again.
+	wal        *wal
+	syncWrites bool
+	walCommit  uint64 // highest commit record written
 }
 
+// Options configure a server's persistence.
+type Options struct {
+	// Dir holds the server's WAL. Empty keeps everything in memory, so
+	// nothing survives a crash.
+	Dir string
+	// NoSync skips fsync. Entries still reach the OS, which is enough for an
+	// in-process crash but not a machine crash; for benchmarks only.
+	NoSync bool
+}
+
+// New returns an in-memory server.
 func New(name, vm string, ep transport.Endpoint, t common.Timing) *Server {
+	s, err := NewWithOptions(name, vm, ep, t, Options{})
+	if err != nil {
+		panic(err) // unreachable without a Dir
+	}
+	return s
+}
+
+// NewWithOptions returns a server that, if opts.Dir is set, first recovers
+// its log from the WAL there and applies it up to the last commit record.
+// A recovered server starts idle, like any other, and learns its role from
+// the view manager.
+func NewWithOptions(name, vm string, ep transport.Endpoint, t common.Timing, opts Options) (*Server, error) {
+	s := newServer(name, vm, ep, t)
+	if opts.Dir == "" {
+		return s, nil
+	}
+	w, rec, err := openWAL(opts.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("server %s: %w", name, err)
+	}
+	s.wal, s.syncWrites = w, !opts.NoSync
+	s.log = append(s.log, rec.entries...)
+	s.walCommit = rec.commit
+	s.commitIndex = rec.commit
+	s.applyCommittedLocked() // no lock needed yet: nothing else has s
+	return s, nil
+}
+
+func newServer(name, vm string, ep transport.Endpoint, t common.Timing) *Server {
 	s := &Server{
 		name:         name,
 		vm:           vm,
@@ -135,10 +182,17 @@ func New(name, vm string, ep transport.Endpoint, t common.Timing) *Server {
 // Start begins pinging the view manager.
 func (s *Server) Start() { go s.pingLoop() }
 
-// Kill simulates a crash-stop: the server stops sending and answering.
+// Kill simulates a crash-stop: the server stops sending and answering, and
+// closes its WAL so a server restarted on the same directory owns the file.
+// Every write to the WAL happens under s.mu, so once Kill holds s.mu no
+// handler is midway through one; handlers check dead after locking.
 func (s *Server) Kill() {
 	s.dead.Store(true)
 	s.mu.Lock()
+	if s.wal != nil {
+		s.wal.close()
+		s.wal = nil
+	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
 }
@@ -235,7 +289,32 @@ func (s *Server) adoptViewLocked(num uint64, primary string) {
 
 // ---- Log and state ----
 
+// persistEntriesLocked writes entries to the WAL and fsyncs, so they survive
+// a crash. Callers count the entries as stored only after this returns. A
+// disk error is outside our failure model, so it stops the process.
+func (s *Server) persistEntriesLocked(truncatedTo uint64, truncated bool, entries []common.Entry) {
+	if s.wal == nil || (!truncated && len(entries) == 0) {
+		return
+	}
+	if truncated {
+		s.wal.addTruncate(truncatedTo)
+	}
+	for _, e := range entries {
+		s.wal.addEntry(e)
+	}
+	if err := s.wal.flush(s.syncWrites); err != nil {
+		panic(fmt.Sprintf("server %s: wal write: %v", s.name, err))
+	}
+}
+
 func (s *Server) applyCommittedLocked() {
+	if s.wal != nil && s.commitIndex > s.walCommit {
+		s.wal.addCommit(s.commitIndex)
+		if err := s.wal.flush(false); err != nil {
+			panic(fmt.Sprintf("server %s: wal write: %v", s.name, err))
+		}
+		s.walCommit = s.commitIndex
+	}
 	for s.applied < s.commitIndex {
 		s.applied++
 		e := s.log[s.applied]
@@ -305,6 +384,8 @@ func (s *Server) appendLocked(e common.Entry) uint64 {
 	e.Index = s.lastIndex() + 1
 	e.View = s.view.Num
 	s.log = append(s.log, e)
+	// On disk before it can commit: the coordinator's copy counts too.
+	s.persistEntriesLocked(0, false, []common.Entry{e})
 	s.noteTentativeLocked(e)
 	for _, ch := range s.wake {
 		select {
@@ -363,7 +444,9 @@ func (s *Server) waitCommitLocked(idx uint64) common.Err {
 // checkServingLocked reports whether the coordinator may answer now. Reads
 // also need a valid lease so a fenced coordinator can't return stale data.
 func (s *Server) checkServingLocked(read bool) common.Err {
-	if s.role != rolePrimary {
+	// dead is rechecked under the lock: a handler that was waiting for it
+	// while Kill closed the WAL must not log an entry that never reaches disk.
+	if s.dead.Load() || s.role != rolePrimary {
 		return common.ErrWrongServer
 	}
 	now := time.Now()

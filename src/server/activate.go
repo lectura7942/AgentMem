@@ -108,11 +108,16 @@ func (s *Server) activate(v common.View) {
 			commit = r.reply.CommitIndex
 		}
 	}
+	var adopted []common.Entry
 	for _, e := range longest {
 		if e.Index == s.lastIndex()+1 {
 			s.log = append(s.log, e)
+			adopted = append(adopted, e)
 		}
 	}
+	// Some adopted entries may commit as soon as we serve, so they must be
+	// on our disk first, like entries we append ourselves.
+	s.persistEntriesLocked(0, false, adopted)
 
 	// Caches from earlier views are cleared by their clients, so start with
 	// an empty callback table (and don't invalidate for a stale one).

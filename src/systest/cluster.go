@@ -25,6 +25,9 @@ type Cluster struct {
 	VM      *viewmgr.ViewManager
 	Names   []string
 	Servers map[string]*server.Server
+	// Dirs holds each server's data directory (its WAL). It outlives the
+	// server, so Restart can recover from it.
+	Dirs map[string]string
 
 	mu     sync.Mutex
 	clerks []*client.Clerk // closed on Shutdown
@@ -48,6 +51,7 @@ func NewClusterWithTiming(t testing.TB, n int, seed int64, timing common.Timing)
 		Net:     transport.NewNetwork(seed),
 		Timing:  timing,
 		Servers: make(map[string]*server.Server),
+		Dirs:    make(map[string]string),
 	}
 	c.Net.SetTimeout(50 * time.Millisecond)
 	for i := 1; i <= n; i++ {
@@ -56,9 +60,10 @@ func NewClusterWithTiming(t testing.TB, n int, seed int64, timing common.Timing)
 	c.VM = viewmgr.New(c.Names, c.Timing)
 	c.Net.AddNode(vmName, c.VM)
 	for _, name := range c.Names {
-		s := server.New(name, vmName, c.Net.Endpoint(name), c.Timing)
-		c.Servers[name] = s
-		c.Net.AddNode(name, s)
+		// Registered before t.Cleanup(c.Shutdown), so (cleanups run last
+		// first) the directory is removed only after every server is killed.
+		c.Dirs[name] = t.TempDir()
+		c.Servers[name] = c.newServer(name)
 	}
 	c.VM.Start()
 	for _, s := range c.Servers {
@@ -92,10 +97,42 @@ func (c *Cluster) Clerk(id string) *client.Clerk {
 	return ck
 }
 
-// Kill crash-stops a server.
+// newServer builds server name on its data directory, recovering whatever
+// its WAL holds, and registers it on the network (replacing any earlier one).
+func (c *Cluster) newServer(name string) *server.Server {
+	c.t.Helper()
+	s, err := server.NewWithOptions(name, vmName, c.Net.Endpoint(name), c.Timing, server.Options{Dir: c.Dirs[name]})
+	if err != nil {
+		c.t.Fatalf("start %s: %v", name, err)
+	}
+	c.Net.AddNode(name, s)
+	return s
+}
+
+// Kill crash-stops a server. Its disk (data directory) stays intact.
 func (c *Cluster) Kill(name string) {
 	c.Net.SetEnabled(name, false)
 	c.Servers[name].Kill()
+}
+
+// Restart brings a killed server back as a new process on the same disk: it
+// recovers its log from the WAL and reconnects.
+//
+// It first waits until the view manager has dropped the server from the
+// view. A coordinator that came back into its old view would have lost the
+// table of which clients cache which keys, and so could acknowledge writes
+// without invalidating them. The view manager never adds a server back (that
+// needs state transfer), so the restarted server stays idle.
+func (c *Cluster) Restart(name string) *server.Server {
+	c.t.Helper()
+	c.WaitView(func(v common.View) bool {
+		return v.Primary != name && !v.IsBackup(name)
+	}, 2*time.Second)
+	s := c.newServer(name)
+	c.Servers[name] = s
+	c.Net.SetEnabled(name, true)
+	s.Start()
+	return s
 }
 
 func (c *Cluster) View() common.View { return c.VM.CurrentView() }
