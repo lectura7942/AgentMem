@@ -105,11 +105,30 @@ type GetArgs struct {
 	Cache    bool
 }
 
+// GetReply: Epoch is the client's disconnect epoch at the coordinator (see
+// KeepAliveReply).
 type GetReply struct {
 	Err     Err
 	Value   []byte
 	Version uint64
 	View    uint64
+	Epoch   uint64
+}
+
+// KeepAliveArgs renews a client's cache lease. The coordinator answers OK
+// only while it may serve reads (ready, and its own read lease is valid).
+type KeepAliveArgs struct {
+	ClientID string
+}
+
+// KeepAliveReply: Epoch counts how many invalidations the client has missed
+// at this coordinator. A client that sees (View, Epoch) go up clears its whole
+// cache, since an entry in it may have missed an invalidation. Every reply
+// carries the epoch, so losing one doesn't lose the signal.
+type KeepAliveReply struct {
+	Err   Err
+	View  uint64
+	Epoch uint64
 }
 
 type PutArgs struct {
@@ -273,6 +292,13 @@ type Timing struct {
 	// a client's cached copy before marking the client disconnected and
 	// acknowledging the write anyway.
 	InvalidateTimeout time.Duration
+	// CacheLease: a client serves its cache only until CacheLease after it
+	// sent the latest request the coordinator answered OK (a KeepAlive or a
+	// cached Get). This bounds staleness for a partitioned or disconnected
+	// client (property 5).
+	CacheLease time.Duration
+	// KeepAliveInterval: how often a client with a cache renews its lease.
+	KeepAliveInterval time.Duration
 }
 
 func DefaultTiming() Timing {
@@ -284,5 +310,7 @@ func DefaultTiming() Timing {
 		PromotionWait:     150 * time.Millisecond,
 		WriteTimeout:      500 * time.Millisecond,
 		InvalidateTimeout: 100 * time.Millisecond,
+		CacheLease:        100 * time.Millisecond,
+		KeepAliveInterval: 20 * time.Millisecond,
 	}
 }

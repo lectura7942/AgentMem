@@ -70,22 +70,47 @@ type Clerk struct {
 	minVersion map[cacheKey]uint64
 	hits       uint64
 	misses     uint64
+	// The cache is served only before leaseUntil, which is CacheLease after
+	// the send time of the latest KeepAlive or cached Get answered OK.
+	leaseUntil time.Time
+	// (cacheView, cacheEpoch) is the newest coordinator view and disconnect
+	// epoch seen. When a reply shows a newer pair, the cache may hold values
+	// that missed an invalidation, so it is cleared.
+	cacheView  uint64
+	cacheEpoch uint64
+
+	keepAliveOnce sync.Once
+	closeOnce     sync.Once
+	stop          chan struct{}
 
 	// Timeout bounds one operation, including all retries.
 	Timeout time.Duration
 	// RetryInterval is the pause between attempts.
 	RetryInterval time.Duration
+	// CacheLease and KeepAliveInterval: see common.Timing. Set them before
+	// the first Get.
+	CacheLease        time.Duration
+	KeepAliveInterval time.Duration
 }
 
 // New returns a clerk with the given unique client ID that finds the
 // coordinator through the view manager vm.
 func New(ep transport.Endpoint, vm, id string) *Clerk {
+	t := common.DefaultTiming()
 	return &Clerk{
 		ep: ep, vm: vm, id: id,
 		cache:      make(map[cacheKey]cached),
 		minVersion: make(map[cacheKey]uint64),
+		stop:       make(chan struct{}),
 		Timeout:    5 * time.Second, RetryInterval: 10 * time.Millisecond,
+		CacheLease: t.CacheLease, KeepAliveInterval: t.KeepAliveInterval,
 	}
+}
+
+// Close stops the clerk's keep-alive loop. The clerk still works afterwards,
+// but its cache expires within CacheLease and isn't renewed.
+func (c *Clerk) Close() {
+	c.closeOnce.Do(func() { close(c.stop) })
 }
 
 type cacheKey struct{ ns, key string }
@@ -152,6 +177,10 @@ func (c *Clerk) retry(op func(primary string) (common.Err, error)) (common.Err, 
 func (c *Clerk) Get(ns, key string) ([]byte, uint64, error) {
 	k := cacheKey{ns, key}
 	c.mu.Lock()
+	if !time.Now().Before(c.leaseUntil) {
+		// Lease expired: nothing cached can be trusted any more.
+		clear(c.cache)
+	}
 	if e, ok := c.cache[k]; ok {
 		c.hits++
 		c.mu.Unlock()
@@ -159,22 +188,97 @@ func (c *Clerk) Get(ns, key string) ([]byte, uint64, error) {
 	}
 	c.misses++
 	c.mu.Unlock()
+	c.keepAliveOnce.Do(func() { go c.keepAliveLoop() })
 
-	val, ver, err := c.get(ns, key, true)
+	r, sent, err := c.get(ns, key, true)
 	if err != nil {
 		return nil, 0, err
 	}
 	c.mu.Lock()
-	if ver >= c.minVersion[k] {
-		c.cache[k] = cached{value: append([]byte(nil), val...), version: ver}
+	// A reply older than (cacheView, cacheEpoch), or older than an
+	// invalidation already received, is returned but not cached.
+	if c.observeLocked(r.View, r.Epoch) {
+		c.renewLeaseLocked(sent)
+		if r.Version >= c.minVersion[k] {
+			c.cache[k] = cached{value: append([]byte(nil), r.Value...), version: r.Version}
+		}
 	}
 	c.mu.Unlock()
-	return val, ver, nil
+	return r.Value, r.Version, nil
+}
+
+// observeLocked compares a coordinator reply's (view, epoch) with the
+// cache's. A newer pair clears the cache and is adopted. It returns false if
+// the reply is older, so nothing in it may be cached or renew the lease.
+func (c *Clerk) observeLocked(view, epoch uint64) bool {
+	switch {
+	case view > c.cacheView || (view == c.cacheView && epoch > c.cacheEpoch):
+		clear(c.cache)
+		c.cacheView, c.cacheEpoch = view, epoch
+		return true
+	case view == c.cacheView && epoch == c.cacheEpoch:
+		return true
+	default:
+		return false
+	}
+}
+
+// renewLeaseLocked extends the lease from the send time of a request the
+// coordinator answered OK. Using the send time, not the receive time, keeps
+// the lease safe when the reply is delayed.
+func (c *Clerk) renewLeaseLocked(sent time.Time) {
+	if until := sent.Add(c.CacheLease); until.After(c.leaseUntil) {
+		c.leaseUntil = until
+	}
+}
+
+// keepAliveLoop renews the cache lease every KeepAliveInterval until Close.
+// It starts on the first cached Get.
+func (c *Clerk) keepAliveLoop() {
+	tick := time.NewTicker(c.KeepAliveInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-c.stop:
+			return
+		case <-tick.C:
+		}
+		c.keepAlive()
+	}
+}
+
+func (c *Clerk) keepAlive() {
+	p := c.currentPrimary()
+	if p == "" {
+		c.refresh()
+		if p = c.currentPrimary(); p == "" {
+			return
+		}
+	}
+	sent := time.Now()
+	var reply common.KeepAliveReply
+	if err := c.ep.Call(p, "KeepAlive", &common.KeepAliveArgs{ClientID: c.id}, &reply); err != nil {
+		return // no renewal; the lease runs out if this keeps failing
+	}
+	switch reply.Err {
+	case common.OK:
+		c.mu.Lock()
+		if c.observeLocked(reply.View, reply.Epoch) {
+			c.renewLeaseLocked(sent)
+		}
+		c.mu.Unlock()
+	case common.ErrWrongServer:
+		c.refresh()
+	}
 }
 
 // StrongGet reads a key at the coordinator, skipping any cache.
 func (c *Clerk) StrongGet(ns, key string) ([]byte, uint64, error) {
-	return c.get(ns, key, false)
+	r, _, err := c.get(ns, key, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	return r.Value, r.Version, nil
 }
 
 // Invalidate is called by the coordinator before it acknowledges a write to
@@ -205,27 +309,30 @@ func (c *Clerk) CacheStats() (hits, misses uint64) {
 }
 
 // get reads a key at the coordinator. cache asks it to record this client
-// as caching the key.
-func (c *Clerk) get(ns, key string, cache bool) ([]byte, uint64, error) {
+// as caching the key. It returns the reply and when the answered attempt was
+// sent.
+func (c *Clerk) get(ns, key string, cache bool) (common.GetReply, time.Time, error) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	args := common.GetArgs{NS: ns, Key: key, ClientID: c.id, Seq: c.nextSeq(), Cache: cache}
 	var out common.GetReply
+	var sent time.Time
 	e, err := c.retry(func(p string) (common.Err, error) {
 		var reply common.GetReply
+		start := time.Now()
 		if err := c.ep.Call(p, "Get", &args, &reply); err != nil {
 			return "", err
 		}
-		out = reply
+		out, sent = reply, start
 		return reply.Err, nil
 	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("get %s/%s: %w", ns, key, err)
+		return common.GetReply{}, time.Time{}, fmt.Errorf("get %s/%s: %w", ns, key, err)
 	}
 	if err := toError(e); err != nil {
-		return nil, 0, err
+		return common.GetReply{}, time.Time{}, err
 	}
-	return out.Value, out.Version, nil
+	return out, sent, nil
 }
 
 // Put writes a key and returns its new version.

@@ -15,8 +15,15 @@ import (
 // table and starts an invalidation round for that log index. Every reply that
 // acknowledges the write, whether to the original request or to a retry found
 // in the duplicate table, waits for that round to finish. A client that
-// doesn't answer within InvalidateTimeout is marked disconnected, and the
-// write is acknowledged anyway.
+// doesn't answer within InvalidateTimeout is marked disconnected by bumping
+// its epoch, and the write is acknowledged anyway.
+//
+// Disconnected clients (property 5): every cached Get and KeepAlive reply
+// carries the client's epoch, and a client clears its whole cache when it
+// sees the epoch go up. A client that can't reach the coordinator can't renew
+// its lease, so it stops serving its cache within CacheLease. Either way it
+// serves a value that missed an invalidation for at most CacheLease after the
+// write was acknowledged.
 //
 // The round starts at commit, not when a handler gets around to it. A retry
 // could otherwise reply first, before any invalidation was sent. Invalidating
@@ -42,7 +49,24 @@ func (s *Server) addCacherLocked(k keyID, client string) {
 // resetCallbacksLocked forgets every cacher. Run when becoming coordinator.
 func (s *Server) resetCallbacksLocked() {
 	s.cachers = make(map[keyID]map[string]bool)
-	s.disconnected = make(map[string]bool)
+	s.epochs = make(map[string]uint64)
+}
+
+// KeepAlive renews a client's cache lease. Like a read, it succeeds only
+// while this server may answer reads, so the old coordinator stops renewing
+// leases once its own read lease runs out.
+func (s *Server) KeepAlive(args *common.KeepAliveArgs, reply *common.KeepAliveReply) error {
+	if s.dead.Load() {
+		return errDead
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reply.View = s.view.Num
+	if reply.Err = s.checkServingLocked(true); reply.Err != common.OK {
+		return nil
+	}
+	reply.Epoch = s.epochs[args.ClientID]
+	return nil
 }
 
 // startInvalidationLocked starts invalidating the clients that cache e's key.
@@ -83,7 +107,7 @@ func (s *Server) invalidate(idx uint64, targets map[string]bool, args common.Inv
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range missed {
-		s.disconnected[c] = true
+		s.epochs[c]++
 	}
 	delete(s.invalidating, idx)
 	s.cond.Broadcast()
@@ -127,9 +151,10 @@ func (s *Server) waitAckLocked(idx uint64) common.Err {
 	return common.OK
 }
 
-// Disconnected reports whether client missed an invalidation (for tests).
+// Disconnected reports whether client has missed an invalidation since this
+// server became coordinator (for tests).
 func (s *Server) Disconnected(client string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.disconnected[client]
+	return s.epochs[client] > 0
 }

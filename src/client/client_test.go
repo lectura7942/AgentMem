@@ -428,6 +428,10 @@ type cachingS1 struct {
 	version uint64
 	gets    int
 	cache   []bool
+	// view and epoch are put in every Get and KeepAlive reply
+	view, epoch uint64
+	// keepAliveDown makes KeepAlive calls fail as if the coordinator were unreachable
+	keepAliveDown bool
 	// beforeReply, if set, runs after the value is read but before the reply returns,
 	// so a test can deliver an invalidation while a Get reply is in flight
 	beforeReply func()
@@ -439,6 +443,12 @@ func (s *cachingS1) set(value string, version uint64) {
 	s.value, s.version = value, version
 }
 
+func (s *cachingS1) setViewEpoch(view, epoch uint64) {
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	s.view, s.epoch = view, epoch
+}
+
 func (s *cachingS1) handler() handler {
 	return func(method string, args, reply any) error {
 		switch r := reply.(type) {
@@ -447,6 +457,7 @@ func (s *cachingS1) handler() handler {
 			s.gets++
 			s.cache = append(s.cache, args.(*common.GetArgs).Cache)
 			r.Err, r.Value, r.Version = common.OK, []byte(s.value), s.version
+			r.View, r.Epoch = s.view, s.epoch
 			hook := s.beforeReply
 			s.mux.Unlock()
 			if hook != nil {
@@ -458,6 +469,13 @@ func (s *cachingS1) handler() handler {
 			s.value = string(args.(*common.PutArgs).Value)
 			r.Err, r.Version = common.OK, s.version
 			s.mux.Unlock()
+		case *common.KeepAliveReply:
+			s.mux.Lock()
+			defer s.mux.Unlock()
+			if s.keepAliveDown {
+				return transport.ErrUnreachable
+			}
+			r.Err, r.View, r.Epoch = common.OK, s.view, s.epoch
 		}
 		return nil
 	}
@@ -473,9 +491,11 @@ func newCachingClerk(t *testing.T) (*Clerk, *cachingS1) {
 	t.Helper()
 	f := newFake()
 	f.handle("vm", fixedViewVM("s1"))
-	s1 := &cachingS1{value: "2000", version: 1}
+	s1 := &cachingS1{value: "2000", version: 1, view: 1}
 	f.handle("s1", s1.handler())
-	return newTestClerk(f), s1
+	ck := newTestClerk(f)
+	t.Cleanup(ck.Close)
+	return ck, s1
 }
 
 func mustGet(t *testing.T, ck *Clerk, want string, wantVer uint64) {
@@ -561,5 +581,80 @@ func TestOwnWriteDropsCache(t *testing.T) {
 	mustGet(t, ck, "1500", 2)
 	if n := s1.getCount(); n != 2 {
 		t.Fatalf("coordinator got %d Gets; want 2", n)
+	}
+}
+
+// === Cache lease and disconnect epoch ===
+
+// Without a successful KeepAlive, the cache stops serving CacheLease after the Get that filled it
+func TestCacheExpiresWithoutKeepAlive(t *testing.T) {
+	ck, s1 := newCachingClerk(t)
+	ck.CacheLease = 30 * time.Millisecond
+	s1.keepAliveDown = true
+	mustGet(t, ck, "2000", 1)
+	mustGet(t, ck, "2000", 1) // hit, within the lease
+	time.Sleep(40 * time.Millisecond)
+	mustGet(t, ck, "2000", 1)
+	if n := s1.getCount(); n != 2 {
+		t.Fatalf("coordinator got %d Gets; want 2 (the expired cache must not serve)", n)
+	}
+}
+
+// Successful KeepAlives keep the cache serving long past one CacheLease
+func TestKeepAliveRenewsLease(t *testing.T) {
+	ck, s1 := newCachingClerk(t)
+	ck.CacheLease = 50 * time.Millisecond
+	ck.KeepAliveInterval = 5 * time.Millisecond
+	mustGet(t, ck, "2000", 1)
+	time.Sleep(150 * time.Millisecond)
+	mustGet(t, ck, "2000", 1)
+	if n := s1.getCount(); n != 1 {
+		t.Fatalf("coordinator got %d Gets; want 1 (KeepAlive should keep the cache valid)", n)
+	}
+}
+
+// When the coordinator reports a higher disconnect epoch (the clerk missed an invalidation),
+// the clerk clears its cache even though its lease is still valid
+func TestEpochBumpClearsCache(t *testing.T) {
+	ck, s1 := newCachingClerk(t)
+	ck.CacheLease = time.Second
+	ck.KeepAliveInterval = 5 * time.Millisecond
+	mustGet(t, ck, "2000", 1)
+	s1.set("1500", 2) // a write whose invalidation this clerk missed
+	s1.setViewEpoch(1, 1)
+	time.Sleep(30 * time.Millisecond) // a few KeepAlives
+	mustGet(t, ck, "1500", 2)
+	if n := s1.getCount(); n != 2 {
+		t.Fatalf("coordinator got %d Gets; want 2 (the epoch bump must clear the cache)", n)
+	}
+}
+
+// A newer view also clears the cache
+func TestNewerViewClearsCache(t *testing.T) {
+	ck, s1 := newCachingClerk(t)
+	ck.CacheLease = time.Second
+	ck.KeepAliveInterval = 5 * time.Millisecond
+	mustGet(t, ck, "2000", 1)
+	s1.set("1500", 2)
+	s1.setViewEpoch(2, 0) // a new coordinator; its epochs restart at 0
+	time.Sleep(30 * time.Millisecond)
+	mustGet(t, ck, "1500", 2)
+	if n := s1.getCount(); n != 2 {
+		t.Fatalf("coordinator got %d Gets; want 2 (a newer view must clear the cache)", n)
+	}
+}
+
+// A Get reply from an older view than the clerk has already seen is returned but not cached
+func TestOlderViewReplyNotCached(t *testing.T) {
+	ck, s1 := newCachingClerk(t)
+	s1.keepAliveDown = true
+	s1.setViewEpoch(2, 0)
+	mustGet(t, ck, "2000", 1) // the clerk now knows view 2
+	ck.Invalidate(&common.InvalidateArgs{NS: "notes", Key: "budget", Version: 1}, &common.InvalidateReply{})
+	s1.setViewEpoch(1, 0) // e.g. a late reply from the old coordinator
+	mustGet(t, ck, "2000", 1)
+	mustGet(t, ck, "2000", 1)
+	if n := s1.getCount(); n != 3 {
+		t.Fatalf("coordinator got %d Gets; want 3 (an old-view reply must not be cached)", n)
 	}
 }

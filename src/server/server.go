@@ -99,7 +99,7 @@ type Server struct {
 	// Coordinator only: callback invalidation of client caches (cache.go).
 	cachers      map[keyID]map[string]bool // clients caching each key
 	invalidating map[uint64]bool           // log indexes whose invalidation round is running
-	disconnected map[string]bool           // clients that missed an invalidation
+	epochs       map[string]uint64         // per client: invalidations it missed (its disconnect epoch)
 
 	// Coordinator only, per backup of the current view.
 	match     map[string]uint64    // highest index known to be on the backup
@@ -122,7 +122,7 @@ func New(name, vm string, ep transport.Endpoint, t common.Timing) *Server {
 		tentDups:     make(map[string]dupRecord),
 		cachers:      make(map[keyID]map[string]bool),
 		invalidating: make(map[uint64]bool),
-		disconnected: make(map[string]bool),
+		epochs:       make(map[string]uint64),
 		match:        make(map[string]uint64),
 		next:         make(map[string]uint64),
 		confirmed:    make(map[string]time.Time),
@@ -444,6 +444,7 @@ func (s *Server) Get(args *common.GetArgs, reply *common.GetReply) error {
 	}
 	if args.Cache {
 		s.addCacherLocked(keyID{args.NS, args.Key}, args.ClientID)
+		reply.Epoch = s.epochs[args.ClientID]
 	}
 	reply.Value = append([]byte(nil), rec.value...)
 	reply.Version = rec.version

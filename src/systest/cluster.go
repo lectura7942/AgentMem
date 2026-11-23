@@ -5,6 +5,7 @@ package systest
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +25,9 @@ type Cluster struct {
 	VM      *viewmgr.ViewManager
 	Names   []string
 	Servers map[string]*server.Server
+
+	mu     sync.Mutex
+	clerks []*client.Clerk // closed on Shutdown
 }
 
 // NewCluster starts a view manager and n servers ("s1".."sn"); s1 is the
@@ -56,17 +60,26 @@ func NewCluster(t testing.TB, n int, seed int64) *Cluster {
 }
 
 func (c *Cluster) Shutdown() {
+	c.mu.Lock()
+	for _, ck := range c.clerks {
+		ck.Close()
+	}
+	c.mu.Unlock()
 	c.VM.Kill()
 	for _, s := range c.Servers {
 		s.Kill()
 	}
 }
 
-// Clerk returns a client with the given ID, registered on the network so the
-// coordinator can call Invalidate on it.
+// Clerk returns a client with the given ID and the cluster's cache timing,
+// registered on the network so the coordinator can call Invalidate on it.
 func (c *Cluster) Clerk(id string) *client.Clerk {
 	ck := client.New(c.Net.Endpoint(id), vmName, id)
+	ck.CacheLease, ck.KeepAliveInterval = c.Timing.CacheLease, c.Timing.KeepAliveInterval
 	c.Net.AddNode(id, ck)
+	c.mu.Lock()
+	c.clerks = append(c.clerks, ck)
+	c.mu.Unlock()
 	return ck
 }
 

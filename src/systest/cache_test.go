@@ -140,3 +140,101 @@ func TestUnreachableCacherDoesNotBlockWrite(t *testing.T) {
 	}
 	t.Logf("Put with an unreachable cacher took %v", took)
 }
+
+// === Bounded staleness of cached reads (property 5) ===
+
+// An agent caches a key and is then partitioned while another agent writes the key. The partitioned agent may serve its
+// stale copy for at most CacheLease after the write was acknowledged; after that it must not return the old version
+func TestPartitionedCacherBoundedStaleness(t *testing.T) {
+	c := NewCluster(t, 3, 22)
+	c.WaitServing(2 * time.Second)
+	writer, r := c.Clerk("planner"), c.Clerk("r1")
+	r.Timeout = 50 * time.Millisecond // fail fast while partitioned
+	// Longer than the ~InvalidateTimeout the write waits, so the agent is seen serving its stale copy inside the bound
+	r.CacheLease = 300 * time.Millisecond
+	lease := r.CacheLease
+	if _, err := writer.Put("notes", "budget", []byte("1")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, _, err := r.Get("notes", "budget"); err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+	}
+	if hits, _ := r.CacheStats(); hits != 1 {
+		t.Fatalf("r1 had %d cache hits; want 1, so the key is cached before the partition", hits)
+	}
+
+	c.Net.SetEnabled("r1", false)
+	if _, err := writer.Put("notes", "budget", []byte("2")); err != nil {
+		t.Fatalf("Put during partition: %v", err)
+	}
+	staleUntil := time.Now().Add(lease)
+
+	staleServed, refused := 0, 0
+	for time.Now().Before(staleUntil.Add(150 * time.Millisecond)) {
+		start := time.Now()
+		_, ver, err := r.Get("notes", "budget")
+		switch {
+		case err != nil:
+			refused++
+		case ver < 2 && start.After(staleUntil):
+			t.Fatalf("property 5: partitioned agent returned version %d %v after the write was acknowledged (bound %v)",
+				ver, start.Sub(staleUntil)+lease, lease)
+		case ver < 2:
+			staleServed++
+		}
+	}
+	// The agent can't reach the coordinator, so once its lease ends every Get must fail
+	if refused == 0 {
+		t.Fatalf("partitioned agent never stopped serving from its cache")
+	}
+
+	c.Net.SetEnabled("r1", true)
+	r.Timeout = 2 * time.Second
+	if val, ver, err := r.Get("notes", "budget"); err != nil || ver != 2 || string(val) != "2" {
+		t.Fatalf("after heal Get = %q, %d, %v; want \"2\", 2", val, ver, err)
+	}
+	t.Logf("partitioned agent served its stale copy %d times within the bound, then refused %d Gets", staleServed, refused)
+}
+
+// An agent misses an invalidation during a short partition, but its lease is long enough to still be valid when the
+// partition heals. Its next KeepAlive reports a higher disconnect epoch, so it must clear its cache right away
+// instead of serving the stale copy until the lease ends
+func TestDisconnectedCacherClearsOnReconnect(t *testing.T) {
+	c := NewCluster(t, 3, 23)
+	c.WaitServing(2 * time.Second)
+	writer, r := c.Clerk("planner"), c.Clerk("r1")
+	r.CacheLease = 2 * time.Second // much longer than the partition, so only the epoch can clear the cache
+	if _, err := writer.Put("notes", "budget", []byte("1")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if _, _, err := r.Get("notes", "budget"); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	c.Net.SetEnabled("r1", false)
+	if _, err := writer.Put("notes", "budget", []byte("2")); err != nil {
+		t.Fatalf("Put during partition: %v", err)
+	}
+	if !c.Servers[c.View().Primary].Disconnected("r1") {
+		t.Fatalf("r1 missed an invalidation but was not marked disconnected")
+	}
+	c.Net.SetEnabled("r1", true)
+	healed := time.Now()
+
+	// Within a few keep-alive intervals the agent must see the new epoch and drop the stale copy
+	deadline := healed.Add(10*c.Timing.KeepAliveInterval + 100*time.Millisecond)
+	for {
+		_, ver, err := r.Get("notes", "budget")
+		if err == nil && ver == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("agent still served version %d (%v) %v after reconnecting; its lease runs %v",
+				ver, err, time.Since(healed), r.CacheLease)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Logf("reconnected agent dropped its stale copy %v after the partition healed", time.Since(healed))
+}
