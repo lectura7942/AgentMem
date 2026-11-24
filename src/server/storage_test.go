@@ -144,3 +144,47 @@ func TestServerRecoversFromWAL(t *testing.T) {
 		t.Fatalf("recovered duplicate table entry for c = %+v; want seq 4", d)
 	}
 }
+
+// rewrite replaces the WAL with just the given entries and a commit record,
+// and later appends go to the new file.
+func TestWALRewrite(t *testing.T) {
+	dir := t.TempDir()
+	w, _, err := openWAL(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := uint64(1); i <= 5; i++ {
+		w.addEntry(entry(i, "v"))
+	}
+	w.addCommit(4)
+	if err := w.flush(true); err != nil {
+		t.Fatal(err)
+	}
+
+	// As a checkpoint at index 3 would: keep 4 and 5 (5 is uncommitted).
+	if err := w.rewrite(dir, []common.Entry{entry(4, "v"), entry(5, "v")}, 4, true); err != nil {
+		t.Fatal(err)
+	}
+	w.addEntry(entry(6, "after"))
+	if err := w.flush(true); err != nil {
+		t.Fatal(err)
+	}
+	w.close()
+
+	if _, err := os.Stat(filepath.Join(dir, walFile+".tmp")); !os.IsNotExist(err) {
+		t.Fatalf("temporary file left behind: %v", err)
+	}
+	_, rec, err := openWALFrom(dir, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []common.Entry{entry(4, "v"), entry(5, "v"), entry(6, "after")}
+	if !reflect.DeepEqual(rec.entries, want) || rec.commit != 4 {
+		t.Fatalf("entries = %+v, commit %d; want %+v, commit 4", rec.entries, rec.commit, want)
+	}
+	// Entries 1-3 are gone from the file itself, not just skipped: replaying
+	// from index 0 finds entry 4 where entry 1 should be.
+	if _, _, err := openWAL(dir); err == nil {
+		t.Fatalf("replay from index 0 accepted a WAL that starts at entry 4")
+	}
+}

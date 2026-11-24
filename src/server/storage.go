@@ -206,6 +206,63 @@ func (w *wal) flush(sync bool) error {
 
 func (w *wal) close() error { return w.f.Close() }
 
+// rewrite replaces the WAL in dir with one holding only entries, followed
+// by a commit record for commit, and keeps w open for appending to the new
+// file. A checkpoint uses it to drop the entries its snapshot covers while
+// keeping the ones after it, which may be uncommitted entries this server
+// has already told a coordinator it stores.
+//
+// The new WAL is written to a temporary file and renamed over the old one,
+// so a crash leaves either the old WAL or the new one, never a mix.
+func (w *wal) rewrite(dir string, entries []common.Entry, commit uint64, sync bool) error {
+	var nw wal
+	for _, e := range entries {
+		nw.addEntry(e)
+	}
+	nw.addCommit(commit)
+	if err := replaceFile(dir, walFile, nw.buf, sync); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, walFile), os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	w.f.Close() // the old file, now unlinked
+	w.f, w.buf = f, w.buf[:0]
+	return nil
+}
+
+// replaceFile writes data to dir/name.tmp, fsyncs it if sync is set, renames
+// it over dir/name, and then fsyncs dir so the rename itself survives a crash.
+func replaceFile(dir, name string, data []byte, sync bool) error {
+	tmp := filepath.Join(dir, name+".tmp")
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err == nil && sync {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		return err
+	}
+	if !sync {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
 func appendBytes(p, b []byte) []byte {
 	p = binary.AppendUvarint(p, uint64(len(b)))
 	return append(p, b...)
