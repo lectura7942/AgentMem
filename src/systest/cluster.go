@@ -25,9 +25,11 @@ type Cluster struct {
 	VM      *viewmgr.ViewManager
 	Names   []string
 	Servers map[string]*server.Server
-	// Dirs holds each server's data directory (its WAL). It outlives the
-	// server, so Restart can recover from it.
+	// Dirs holds each server's data directory (its WAL and snapshot). It
+	// outlives the server, so Restart can recover from it.
 	Dirs map[string]string
+	// CheckpointEvery is passed to every server (0: no checkpoints).
+	CheckpointEvery uint64
 	// VMDir holds the view manager's saved view, so RestartVM can recover it.
 	VMDir string
 
@@ -45,15 +47,35 @@ func NewCluster(t testing.TB, n int, seed int64) *Cluster {
 // NewClusterWithTiming is NewCluster with custom timeouts.
 func NewClusterWithTiming(t testing.TB, n int, seed int64, timing common.Timing) *Cluster {
 	t.Helper()
+	return NewClusterWithOptions(t, n, seed, ClusterOptions{Timing: timing})
+}
+
+// ClusterOptions configure NewClusterWithOptions.
+type ClusterOptions struct {
+	Timing common.Timing // zero value: common.DefaultTiming()
+	// CheckpointEvery makes every server checkpoint and drop its covered log
+	// entries after this many applied entries. 0 (the default) keeps the
+	// whole log, which tests that inspect a full log rely on.
+	CheckpointEvery uint64
+}
+
+// NewClusterWithOptions is NewCluster with custom timeouts and checkpoints.
+func NewClusterWithOptions(t testing.TB, n int, seed int64, opts ClusterOptions) *Cluster {
+	t.Helper()
+	timing := opts.Timing
+	if timing == (common.Timing{}) {
+		timing = common.DefaultTiming()
+	}
 	if err := timing.Check(); err != nil {
 		t.Fatalf("unsafe cluster timing: %v", err)
 	}
 	c := &Cluster{
-		t:       t,
-		Net:     transport.NewNetwork(seed),
-		Timing:  timing,
-		Servers: make(map[string]*server.Server),
-		Dirs:    make(map[string]string),
+		t:               t,
+		Net:             transport.NewNetwork(seed),
+		Timing:          timing,
+		Servers:         make(map[string]*server.Server),
+		Dirs:            make(map[string]string),
+		CheckpointEvery: opts.CheckpointEvery,
 	}
 	c.Net.SetTimeout(50 * time.Millisecond)
 	for i := 1; i <= n; i++ {
@@ -129,7 +151,7 @@ func (c *Cluster) RestartVM() {
 // its WAL holds, and registers it on the network (replacing any earlier one).
 func (c *Cluster) newServer(name string) *server.Server {
 	c.t.Helper()
-	s, err := server.NewWithOptions(name, vmName, c.Net.Endpoint(name), c.Timing, server.Options{Dir: c.Dirs[name]})
+	s, err := server.NewWithOptions(name, vmName, c.Net.Endpoint(name), c.Timing, server.Options{Dir: c.Dirs[name], CheckpointEvery: c.CheckpointEvery})
 	if err != nil {
 		c.t.Fatalf("start %s: %v", name, err)
 	}
