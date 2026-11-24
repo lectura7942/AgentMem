@@ -37,14 +37,21 @@ const (
 // View is one configuration chosen by the view manager. View numbers only
 // grow; every server-to-server message carries one, which fences off servers
 // from older views.
+//
+// Joining lists new or restarted servers that the coordinator is bringing up
+// to date. A joining server holds no guarantees: it is never promoted, and
+// the view manager moves it into Backups only after the coordinator of the
+// current view reports it caught up (PingArgs.CaughtUp).
 type View struct {
 	Num     uint64
 	Primary string
 	Backups []string
+	Joining []string
 }
 
 func (v View) Clone() View {
 	v.Backups = append([]string(nil), v.Backups...)
+	v.Joining = append([]string(nil), v.Joining...)
 	return v
 }
 
@@ -55,6 +62,20 @@ func (v View) IsBackup(name string) bool {
 		}
 	}
 	return false
+}
+
+func (v View) IsJoining(name string) bool {
+	for _, j := range v.Joining {
+		if j == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Has reports whether name is in the view in any role.
+func (v View) Has(name string) bool {
+	return v.Primary == name || v.IsBackup(name) || v.IsJoining(name)
 }
 
 // Members returns the coordinator followed by the backups.
@@ -257,6 +278,10 @@ type PingArgs struct {
 	Server    string
 	ViewNum   uint64 // latest view the server knows
 	LastIndex uint64
+	// CaughtUp, sent by the coordinator of view ViewNum: joining servers
+	// that hold every committed entry and that the coordinator now waits for
+	// before committing, so they may become backups.
+	CaughtUp []string
 }
 
 type PingReply struct {
