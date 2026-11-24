@@ -122,3 +122,33 @@ func TestServerRecoversFromSnapshotAndWAL(t *testing.T) {
 		t.Fatalf("duplicate table from snapshot lost: %+v", s.dups)
 	}
 }
+
+// The hash depends only on the state, not on how it was built, and changes
+// when any key, list item or duplicate-table row changes.
+func TestStateHash(t *testing.T) {
+	base := testSnapshot()
+	a := newServer("a", "vm", nil, common.DefaultTiming())
+	a.restoreSnapshotLocked(base)
+	b := newServer("b", "vm", nil, common.DefaultTiming())
+	b.restoreSnapshotLocked(base)
+	ia, ha := a.StateHash()
+	ib, hb := b.StateHash()
+	if ia != ib || ha != hb {
+		t.Fatalf("equal states hash differently: %d %x vs %d %x", ia, ha, ib, hb)
+	}
+
+	changes := map[string]func(*common.Snapshot){
+		"value":     func(s *common.Snapshot) { s.KVs[1].Value = []byte("1400") },
+		"version":   func(s *common.Snapshot) { s.KVs[1].Version++ },
+		"list item": func(s *common.Snapshot) { s.KVs[0].Items[1] = []byte("c") },
+		"dup seq":   func(s *common.Snapshot) { s.Dups[0].Seq++ },
+		"key gone":  func(s *common.Snapshot) { s.KVs = s.KVs[:1] },
+	}
+	for name, change := range changes {
+		snap := testSnapshot()
+		change(&snap)
+		if hashSnapshot(snap) == ha {
+			t.Errorf("changing the %s did not change the hash", name)
+		}
+	}
+}

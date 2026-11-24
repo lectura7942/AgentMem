@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -213,4 +215,50 @@ func (w *wal) reset() error {
 		return err
 	}
 	return w.f.Sync()
+}
+
+// StateHash returns the applied index and a hash of the applied state at
+// that index: every key (plain values and lists) and the duplicate table.
+// Two servers that applied the same log up to the same index have the same
+// hash, however they got there (live replication, WAL replay, snapshot).
+// Used to check property 10 (recovery correctness).
+func (s *Server) StateHash() (uint64, [32]byte) {
+	s.mu.Lock()
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+	return snap.Index, hashSnapshot(snap)
+}
+
+func hashSnapshot(snap common.Snapshot) [32]byte {
+	h := sha256.New()
+	var buf []byte
+	num := func(v uint64) { buf = binary.AppendUvarint(buf[:0], v); h.Write(buf) }
+	str := func(b []byte) { num(uint64(len(b))); h.Write(b) }
+	// Index is not hashed: the caller compares it separately.
+	num(uint64(len(snap.KVs)))
+	for _, kv := range snap.KVs {
+		str([]byte(kv.NS))
+		str([]byte(kv.Key))
+		num(kv.Version)
+		if kv.IsList {
+			num(1)
+			num(uint64(len(kv.Items)))
+			for _, it := range kv.Items {
+				str(it)
+			}
+		} else {
+			num(0)
+			str(kv.Value)
+		}
+	}
+	num(uint64(len(snap.Dups)))
+	for _, d := range snap.Dups {
+		str([]byte(d.ClientID))
+		num(d.Seq)
+		num(d.Index)
+		num(d.Version)
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
 }

@@ -179,6 +179,39 @@ func (c *Cluster) WaitServing(timeout time.Duration) {
 	}
 }
 
+// CheckSameState checks property 10 for the named servers: once they have
+// applied up to the same log index, their state hashes must be equal. It
+// waits (with no writes in flight) for their applied indexes to meet, then
+// compares hashes once; a mismatch at the same index is a real failure.
+func (c *Cluster) CheckSameState(names []string, timeout time.Duration) uint64 {
+	c.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		idx := make(map[string]uint64)
+		hash := make(map[string][32]byte)
+		same := true
+		for _, n := range names {
+			idx[n], hash[n] = c.Servers[n].StateHash()
+			if idx[n] != idx[names[0]] {
+				same = false
+			}
+		}
+		if same {
+			for _, n := range names[1:] {
+				if hash[n] != hash[names[0]] {
+					c.t.Fatalf("property 10 violated: %s and %s both applied up to %d but their states differ",
+						names[0], n, idx[n])
+				}
+			}
+			return idx[names[0]]
+		}
+		if time.Now().After(deadline) {
+			c.t.Fatalf("servers never reached the same applied index: %v", idx)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // CheckAppliedPrefix checks property 3 (single order): for any two servers,
 // one's applied log is a prefix of the other's.
 func (c *Cluster) CheckAppliedPrefix() {
