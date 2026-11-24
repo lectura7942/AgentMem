@@ -187,16 +187,24 @@ func (c *Cluster) CheckAppliedPrefix() {
 	for name, s := range c.Servers {
 		logs[name] = s.AppliedEntries()
 	}
+	// A server that installed a snapshot starts its applied log after the
+	// snapshot index, so compare entries by log index, not position.
 	for a, la := range logs {
 		for b, lb := range logs {
-			if a >= b {
+			if a >= b || len(la) == 0 || len(lb) == 0 {
 				continue
 			}
-			n := min(len(la), len(lb))
-			for i := 0; i < n; i++ {
-				x, y := la[i], lb[i]
+			byIndex := make(map[uint64]common.Entry, len(lb))
+			for _, e := range lb {
+				byIndex[e.Index] = e
+			}
+			for _, x := range la {
+				y, ok := byIndex[x.Index]
+				if !ok {
+					continue
+				}
 				if !x.SameAs(y) || x.NS != y.NS || x.Key != y.Key || x.Version != y.Version || string(x.Value) != string(y.Value) {
-					c.t.Fatalf("property 3 violated: %s and %s differ at index %d: %+v vs %+v", a, b, i+1, x, y)
+					c.t.Fatalf("property 3 violated: %s and %s differ at index %d: %+v vs %+v", a, b, x.Index, x, y)
 				}
 			}
 		}

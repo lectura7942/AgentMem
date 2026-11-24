@@ -190,8 +190,11 @@ func (s *Server) FetchLog(args *common.FetchLogArgs, reply *common.FetchLogReply
 		reply.Err = common.ErrWrongServer
 		return nil
 	}
-	if args.FromIndex >= 1 && args.FromIndex <= s.lastIndex() {
-		reply.Entries = append([]common.Entry(nil), s.log[args.FromIndex:]...)
+	// Never return snapshot placeholders. (A new coordinator's log already
+	// reaches past any backup's snapshot index, since snapshots only cover
+	// committed entries, so this clamp is a safeguard.)
+	if from := max(args.FromIndex, s.logStart); from >= 1 && from <= s.lastIndex() {
+		reply.Entries = append([]common.Entry(nil), s.log[from:]...)
 	}
 	reply.Err, reply.LastIndex, reply.CommitIndex = common.OK, s.lastIndex(), s.commitIndex
 	return nil

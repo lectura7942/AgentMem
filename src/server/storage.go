@@ -53,14 +53,24 @@ type wal struct {
 }
 
 // recoveredLog is what replaying a WAL yields.
+//
+// base is the index of the snapshot the WAL continues from (0 if none; see
+// snapshot.go). Records for entries at or below base are already covered by
+// the snapshot and are skipped.
 type recoveredLog struct {
-	entries []common.Entry // entries[i].Index == i+1
-	commit  uint64         // highest commit record, at most len(entries)
+	base    uint64
+	entries []common.Entry // entries[i].Index == base+i+1
+	commit  uint64         // highest commit record, at most base+len(entries)
 }
+
+func (rec *recoveredLog) last() uint64 { return rec.base + uint64(len(rec.entries)) }
 
 // openWAL replays dir's WAL (creating dir and the file if needed), cuts off
 // a torn tail, and returns the WAL opened for appending.
-func openWAL(dir string) (*wal, recoveredLog, error) {
+func openWAL(dir string) (*wal, recoveredLog, error) { return openWALFrom(dir, 0) }
+
+// openWALFrom is openWAL for a WAL that continues a snapshot at index base.
+func openWALFrom(dir string, base uint64) (*wal, recoveredLog, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, recoveredLog{}, err
 	}
@@ -68,7 +78,7 @@ func openWAL(dir string) (*wal, recoveredLog, error) {
 	if err != nil {
 		return nil, recoveredLog{}, err
 	}
-	rec, good, err := replayWAL(f)
+	rec, good, err := replayWALFrom(f, base)
 	if err == nil {
 		// Drop a torn tail so later records follow the last good one.
 		err = f.Truncate(good)
@@ -85,8 +95,10 @@ func openWAL(dir string) (*wal, recoveredLog, error) {
 
 // replayWAL reads every complete record and returns the rebuilt log and the
 // offset just past the last good record.
-func replayWAL(r io.ReaderAt) (recoveredLog, int64, error) {
-	var rec recoveredLog
+func replayWAL(r io.ReaderAt) (recoveredLog, int64, error) { return replayWALFrom(r, 0) }
+
+func replayWALFrom(r io.ReaderAt, base uint64) (recoveredLog, int64, error) {
+	rec := recoveredLog{base: base}
 	var off int64
 	hdr := make([]byte, 8)
 	for {
@@ -110,9 +122,7 @@ func replayWAL(r io.ReaderAt) (recoveredLog, int64, error) {
 		}
 		off += 8 + int64(n)
 	}
-	if rec.commit > uint64(len(rec.entries)) {
-		rec.commit = uint64(len(rec.entries))
-	}
+	rec.commit = min(max(rec.commit, base), rec.last())
 	return rec, off, nil
 }
 
@@ -124,18 +134,21 @@ func (rec *recoveredLog) apply(p []byte) error {
 		if d.err != nil {
 			return d.err
 		}
-		last := uint64(len(rec.entries))
-		if e.Index == 0 || e.Index > last+1 {
+		if e.Index <= rec.base {
+			return nil // covered by the snapshot
+		}
+		last := rec.last()
+		if e.Index > last+1 {
 			return fmt.Errorf("entry %d after log end %d", e.Index, last)
 		}
-		rec.entries = append(rec.entries[:e.Index-1], e)
+		rec.entries = append(rec.entries[:e.Index-rec.base-1], e)
 	case walTruncate:
 		last := d.uvarint()
 		if d.err != nil {
 			return d.err
 		}
-		if last < uint64(len(rec.entries)) {
-			rec.entries = rec.entries[:last]
+		if last < rec.last() {
+			rec.entries = rec.entries[:max(last, rec.base)-rec.base]
 		}
 	case walCommit:
 		idx := d.uvarint()

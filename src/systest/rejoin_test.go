@@ -68,6 +68,88 @@ func TestRestartedBackupRejoinsAndCatchesUp(t *testing.T) {
 	t.Logf("rejoined %s alone served all %d acknowledged writes", b, len(acked))
 }
 
+// A backup misses more than SnapshotLag writes, so it rejoins through a
+// snapshot instead of the log. It must then survive another restart (from
+// snapshot plus WAL), and alone serve every acknowledged write, plain values
+// and lists alike.
+func TestFarBehindJoinerCatchesUpBySnapshot(t *testing.T) {
+	c := NewCluster(t, 3, 42)
+	c.WaitServing(2 * time.Second)
+	ck := c.Clerk("a1")
+
+	acked := make(map[string]string)
+	var items []string
+	write := func(i int) {
+		t.Helper()
+		k, v := fmt.Sprintf("k%d", i%50), fmt.Sprint(i)
+		if _, err := ck.Put("notes", k, []byte(v)); err != nil {
+			t.Fatalf("Put %s: %v", k, err)
+		}
+		acked[k] = v
+		if i%10 == 0 {
+			if _, err := ck.Append("findings", "f", []byte(v)); err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			items = append(items, v)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		write(i)
+	}
+
+	b := c.View().Backups[0]
+	c.Kill(b)
+	c.WaitView(func(v common.View) bool { return !v.Has(b) }, 2*time.Second)
+	for i := 20; i < 20+700; i++ { // over SnapshotLag (512) entries behind
+		write(i)
+	}
+
+	c.Restart(b)
+	c.WaitRejoined(b, 3*time.Second)
+	st := c.Servers[b].Status()
+	if st.LogStart <= 1 {
+		t.Fatalf("%s caught up without a snapshot: %+v", b, st)
+	}
+	t.Logf("%s installed a snapshot at index %d", b, st.LogStart-1)
+	for i := 720; i < 730; i++ {
+		write(i)
+	}
+	c.CheckAppliedPrefix()
+
+	// Restart it again: it must recover from the snapshot plus its WAL.
+	c.Kill(b)
+	r := c.Recover(b)
+	if rst := r.Status(); rst.LogStart != st.LogStart || rst.Applied < st.LogStart-1 {
+		t.Fatalf("after restart %+v; want log start %d from the snapshot file", rst, st.LogStart)
+	}
+	c.Resume(b)
+	v := c.WaitRejoined(b, 3*time.Second)
+
+	// Alone, it must hold everything.
+	for _, name := range v.Members() {
+		if name != b {
+			c.Kill(name)
+		}
+	}
+	c.WaitView(func(v common.View) bool { return v.Primary == b }, 2*time.Second)
+	reader := c.Clerk("reader")
+	for k, want := range acked {
+		got, _, err := reader.StrongGet("notes", k)
+		if err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v; want %q", k, got, err, want)
+		}
+	}
+	kvs, err := reader.Scan("findings", "f")
+	if err != nil || len(kvs) != 1 || len(kvs[0].Items) != len(items) {
+		t.Fatalf("list after snapshot: %+v, %v; want %d items", kvs, err, len(items))
+	}
+	for i, it := range kvs[0].Items {
+		if string(it) != items[i] {
+			t.Fatalf("list item %d = %q; want %q", i, it, items[i])
+		}
+	}
+}
+
 // The coordinator is partitioned with a client that keeps writing. Those
 // writes never commit, but they sit at the end of its log. After the heal it
 // rejoins, and must drop them: if it kept them, then after it is promoted

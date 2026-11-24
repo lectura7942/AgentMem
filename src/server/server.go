@@ -88,6 +88,7 @@ type Server struct {
 	readyAt  time.Time // coordinator answers nothing before this
 
 	log         []common.Entry // log[0] is a sentinel; log[i].Index == i
+	logStart    uint64         // first real entry; earlier ones are placeholders covered by a snapshot (snapshot.go)
 	commitIndex uint64
 	applied     uint64
 	kv          map[keyID]record // committed state
@@ -126,6 +127,7 @@ type Server struct {
 	// Durability (storage.go). wal is nil for an in-memory server, and is
 	// closed and set to nil by Kill, so a killed server never writes again.
 	wal        *wal
+	walDir     string // where the WAL and the snapshot file live
 	syncWrites bool
 	walCommit  uint64 // highest commit record written
 }
@@ -158,15 +160,25 @@ func NewWithOptions(name, vm string, ep transport.Endpoint, t common.Timing, opt
 	if opts.Dir == "" {
 		return s, nil
 	}
-	w, rec, err := openWAL(opts.Dir)
+	// A snapshot, if any, comes first; the WAL continues from its index.
+	snap, err := readSnapshotFile(opts.Dir)
 	if err != nil {
 		return nil, fmt.Errorf("server %s: %w", name, err)
 	}
-	s.wal, s.syncWrites = w, !opts.NoSync
+	var base uint64
+	if snap != nil {
+		s.restoreSnapshotLocked(*snap) // no lock needed yet: nothing else has s
+		base = snap.Index
+	}
+	w, rec, err := openWALFrom(opts.Dir, base)
+	if err != nil {
+		return nil, fmt.Errorf("server %s: %w", name, err)
+	}
+	s.wal, s.walDir, s.syncWrites = w, opts.Dir, !opts.NoSync
 	s.log = append(s.log, rec.entries...)
 	s.walCommit = rec.commit
 	s.commitIndex = rec.commit
-	s.applyCommittedLocked() // no lock needed yet: nothing else has s
+	s.applyCommittedLocked()
 	return s, nil
 }
 
@@ -177,6 +189,7 @@ func newServer(name, vm string, ep transport.Endpoint, t common.Timing) *Server 
 		ep:           ep,
 		t:            t,
 		log:          make([]common.Entry, 1),
+		logStart:     1,
 		kv:           make(map[keyID]record),
 		tentVer:      make(map[keyID]uint64),
 		tentList:     make(map[keyID]bool),
@@ -222,6 +235,7 @@ type Status struct {
 	LastIndex   uint64
 	CommitIndex uint64
 	Applied     uint64
+	LogStart    uint64 // > 1 once a snapshot was installed
 }
 
 func (s *Server) Status() Status {
@@ -230,14 +244,20 @@ func (s *Server) Status() Status {
 	return Status{
 		Name: s.name, Role: s.role.String(), View: s.view.Num, Ready: s.ready,
 		LastIndex: s.lastIndex(), CommitIndex: s.commitIndex, Applied: s.applied,
+		LogStart: s.logStart,
 	}
 }
 
 // AppliedEntries returns a copy of the entries applied so far (property 3).
+// Entries covered by an installed snapshot are not included: the result
+// starts at Status().LogStart.
 func (s *Server) AppliedEntries() []common.Entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]common.Entry(nil), s.log[1:s.applied+1]...)
+	if s.applied < s.logStart {
+		return nil
+	}
+	return append([]common.Entry(nil), s.log[s.logStart:s.applied+1]...)
 }
 
 func (s *Server) lastIndex() uint64 { return uint64(len(s.log) - 1) }

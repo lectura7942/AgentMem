@@ -272,6 +272,51 @@ type FetchLogReply struct {
 	CommitIndex uint64
 }
 
+// Snapshot is a server's applied state at log index Index: every key
+// (plain values and lists) and the duplicate table. Applying entries
+// Index+1, Index+2, ... to it gives the same state as applying the whole log.
+// It is used for state transfer to a joining server that is far behind, and
+// is meant to double as the on-disk checkpoint format.
+// KVs are sorted by (NS, Key) and Dups by ClientID, so equal states encode
+// identically.
+type Snapshot struct {
+	Index uint64
+	KVs   []SnapshotKV
+	Dups  []SnapshotDup
+}
+
+// SnapshotKV is one key. A list key has IsList set and its items in Items.
+type SnapshotKV struct {
+	NS, Key string
+	Value   []byte
+	IsList  bool
+	Items   [][]byte
+	Version uint64
+}
+
+// SnapshotDup is one client's latest logged write (duplicate table row).
+type SnapshotDup struct {
+	ClientID string
+	Seq      uint64
+	Index    uint64 // log index of the write
+	Version  uint64 // the reply it got
+}
+
+// InstallSnapshotArgs replaces a far-behind joining server's state with the
+// coordinator's snapshot; replication then continues from Snapshot.Index+1.
+type InstallSnapshotArgs struct {
+	View     uint64
+	Primary  string
+	Snapshot Snapshot
+}
+
+type InstallSnapshotReply struct {
+	Err        Err
+	View       uint64
+	MatchIndex uint64 // the receiver now holds the log up to here
+	LastIndex  uint64
+}
+
 // ---- Server/client -> view manager ----
 
 type PingArgs struct {

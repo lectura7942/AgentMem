@@ -19,7 +19,14 @@ func (s *Server) startReplicatorsLocked() {
 	for _, b := range targets {
 		members[b] = true
 		if _, ok := s.next[b]; !ok {
-			s.next[b] = s.match[b] + 1
+			if s.view.IsJoining(b) {
+				// Start optimistically at our log's end: a joiner holding
+				// less answers ErrLogMismatch with its last index, which
+				// tells us whether to send entries or a snapshot.
+				s.next[b] = s.lastIndex() + 1
+			} else {
+				s.next[b] = s.match[b] + 1
+			}
 		}
 		ch := make(chan struct{}, 1)
 		s.wake[b] = ch
@@ -67,6 +74,16 @@ func (s *Server) replicator(vnum uint64, b string, wake chan struct{}) {
 		if next > last+1 {
 			next = last + 1
 		}
+		// Entries before logStart exist only as a snapshot; a joining
+		// server far behind also gets one rather than the whole log.
+		if next < s.logStart || (s.view.IsJoining(b) && !s.caughtUp[b] && last+1-next > SnapshotLag) {
+			snap := s.snapshotLocked()
+			s.mu.Unlock()
+			if err := s.sendSnapshot(vnum, b, snap); err != nil {
+				time.Sleep(s.t.ReplicateInterval)
+			}
+			continue
+		}
 		end := last + 1
 		if end > next+maxBatch {
 			end = next + maxBatch
@@ -93,23 +110,10 @@ func (s *Server) replicator(vnum uint64, b string, wake chan struct{}) {
 		if err == nil {
 			switch reply.Err {
 			case common.OK:
-				if reply.MatchIndex > s.match[b] {
-					s.match[b] = reply.MatchIndex
-				}
-				if s.next[b] < s.match[b]+1 {
-					s.next[b] = s.match[b] + 1
-				}
 				if sent.After(s.confirmed[b]) {
 					s.confirmed[b] = sent
 				}
-				// A joining server that now holds every committed entry is
-				// caught up. Commits from here on wait for it (see
-				// advanceCommitLocked), so it keeps holding every committed
-				// entry and is safe to make a backup.
-				if s.view.IsJoining(b) && !s.caughtUp[b] && s.match[b] >= s.commitIndex {
-					s.caughtUp[b] = true
-				}
-				s.advanceCommitLocked()
+				s.recordMatchLocked(b, reply.MatchIndex)
 				more = s.next[b] <= s.lastIndex()
 			case common.ErrLogMismatch:
 				s.next[b] = reply.LastIndex + 1
@@ -137,6 +141,24 @@ func (s *Server) replicator(vnum uint64, b string, wake chan struct{}) {
 			}
 		}
 	}
+}
+
+// recordMatchLocked notes that b holds our log up to m (from a Replicate or
+// InstallSnapshot reply) and commits what that allows.
+func (s *Server) recordMatchLocked(b string, m uint64) {
+	if m > s.match[b] {
+		s.match[b] = m
+	}
+	if s.next[b] < s.match[b]+1 {
+		s.next[b] = s.match[b] + 1
+	}
+	// A joining server that now holds every committed entry is caught up.
+	// Commits from here on wait for it (see advanceCommitLocked), so it
+	// keeps holding every committed entry and is safe to make a backup.
+	if s.view.IsJoining(b) && !s.caughtUp[b] && s.match[b] >= s.commitIndex {
+		s.caughtUp[b] = true
+	}
+	s.advanceCommitLocked()
 }
 
 // Replicate is the backup side of replication.
@@ -175,6 +197,9 @@ func (s *Server) Replicate(args *common.ReplicateArgs, reply *common.ReplicateRe
 	truncated, truncatedTo := false, uint64(0)
 	for i, e := range args.Entries {
 		idx := args.PrevIndex + 1 + uint64(i)
+		if idx < s.logStart {
+			continue // covered by our snapshot (a delayed message)
+		}
 		if idx <= s.lastIndex() {
 			if s.log[idx].SameAs(e) {
 				continue // already have it (duplicate or reordered message)
