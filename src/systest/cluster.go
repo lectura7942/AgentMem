@@ -116,23 +116,41 @@ func (c *Cluster) Kill(name string) {
 }
 
 // Restart brings a killed server back as a new process on the same disk: it
-// recovers its log from the WAL and reconnects.
+// recovers its log from the WAL and reconnects. The view manager then adds
+// it as joining, and it becomes a backup once the coordinator has caught it
+// up (WaitRejoined).
+func (c *Cluster) Restart(name string) *server.Server {
+	c.t.Helper()
+	s := c.Recover(name)
+	c.Resume(name)
+	return s
+}
+
+// Recover rebuilds a killed server from its disk without starting it, so a
+// test can inspect exactly what its WAL held. Resume starts it.
 //
 // It first waits until the view manager has dropped the server from the
 // view. A coordinator that came back into its old view would have lost the
 // table of which clients cache which keys, and so could acknowledge writes
-// without invalidating them. The view manager never adds a server back (that
-// needs state transfer), so the restarted server stays idle.
-func (c *Cluster) Restart(name string) *server.Server {
+// without invalidating them; it must rejoin as a new member instead.
+func (c *Cluster) Recover(name string) *server.Server {
 	c.t.Helper()
-	c.WaitView(func(v common.View) bool {
-		return v.Primary != name && !v.IsBackup(name)
-	}, 2*time.Second)
+	c.WaitView(func(v common.View) bool { return !v.Has(name) }, 2*time.Second)
 	s := c.newServer(name)
 	c.Servers[name] = s
-	c.Net.SetEnabled(name, true)
-	s.Start()
 	return s
+}
+
+// Resume reconnects and starts a server returned by Recover.
+func (c *Cluster) Resume(name string) {
+	c.Net.SetEnabled(name, true)
+	c.Servers[name].Start()
+}
+
+// WaitRejoined waits until name is a backup again.
+func (c *Cluster) WaitRejoined(name string, timeout time.Duration) common.View {
+	c.t.Helper()
+	return c.WaitView(func(v common.View) bool { return v.IsBackup(name) }, timeout)
 }
 
 func (c *Cluster) View() common.View { return c.VM.CurrentView() }

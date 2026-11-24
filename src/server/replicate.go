@@ -9,13 +9,14 @@ import (
 
 const maxBatch = 256
 
-// startReplicatorsLocked starts one replicator per backup of the current
-// view. Replicators from older views exit on their own when they see the
-// view number change.
+// startReplicatorsLocked starts one replicator per backup and joining server
+// of the current view. Replicators from older views exit on their own when
+// they see the view number change.
 func (s *Server) startReplicatorsLocked() {
 	members := make(map[string]bool)
 	s.wake = make(map[string]chan struct{})
-	for _, b := range s.view.Backups {
+	targets := append(append([]string(nil), s.view.Backups...), s.view.Joining...)
+	for _, b := range targets {
 		members[b] = true
 		if _, ok := s.next[b]; !ok {
 			s.next[b] = s.match[b] + 1
@@ -37,6 +38,13 @@ func (s *Server) startReplicatorsLocked() {
 	for b := range s.confirmed {
 		if !members[b] {
 			delete(s.confirmed, b)
+		}
+	}
+	// Only still-joining servers need tracking; the view manager has made the
+	// others backups (or dropped them).
+	for j := range s.caughtUp {
+		if !s.view.IsJoining(j) {
+			delete(s.caughtUp, j)
 		}
 	}
 }
@@ -94,6 +102,13 @@ func (s *Server) replicator(vnum uint64, b string, wake chan struct{}) {
 				if sent.After(s.confirmed[b]) {
 					s.confirmed[b] = sent
 				}
+				// A joining server that now holds every committed entry is
+				// caught up. Commits from here on wait for it (see
+				// advanceCommitLocked), so it keeps holding every committed
+				// entry and is safe to make a backup.
+				if s.view.IsJoining(b) && !s.caughtUp[b] && s.match[b] >= s.commitIndex {
+					s.caughtUp[b] = true
+				}
 				s.advanceCommitLocked()
 				more = s.next[b] <= s.lastIndex()
 			case common.ErrLogMismatch:
@@ -143,10 +158,13 @@ func (s *Server) Replicate(args *common.ReplicateArgs, reply *common.ReplicateRe
 		s.adoptViewLocked(args.View, args.Primary)
 	}
 	reply.View = s.view.Num
-	if s.role != roleBackup || s.view.Primary != args.Primary {
+	if (s.role != roleBackup && s.role != roleJoining) || s.view.Primary != args.Primary {
 		reply.Err = common.ErrWrongServer
 		return nil
 	}
+	// Back in the view after being out of it: drop stale uncommitted entries
+	// before acknowledging anything (see trimLocked).
+	s.trimLocked()
 
 	last := s.lastIndex()
 	if args.PrevIndex > last {

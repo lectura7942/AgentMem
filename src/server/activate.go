@@ -48,13 +48,18 @@ func (s *Server) activate(v common.View) {
 		if !s.stillActivating(v.Num) {
 			return
 		}
+		// Decide who to ask before starting any fetch: the fetches write
+		// results concurrently, so the loop below must not read it.
+		var pending []string
+		for _, b := range v.Backups {
+			if _, done := results[b]; !done {
+				pending = append(pending, b)
+			}
+		}
 		var mu sync.Mutex
 		var wg sync.WaitGroup
 		fenced := false
-		for _, b := range v.Backups {
-			if _, done := results[b]; done {
-				continue
-			}
+		for _, b := range pending {
 			wg.Add(1)
 			go func(b string) {
 				defer wg.Done()
@@ -126,6 +131,8 @@ func (s *Server) activate(v common.View) {
 	s.match = make(map[string]uint64)
 	s.next = make(map[string]uint64)
 	s.confirmed = make(map[string]time.Time)
+	// Joining servers must catch up again with this coordinator's log.
+	s.caughtUp = make(map[string]bool)
 	for b, r := range results {
 		m := min(r.reply.LastIndex, s.lastIndex())
 		s.match[b] = m

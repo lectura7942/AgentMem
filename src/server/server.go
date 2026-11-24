@@ -34,6 +34,9 @@ const (
 	roleIdle role = iota
 	roleBackup
 	rolePrimary
+	// roleJoining: in the view's Joining list. Accepts replication like a
+	// backup, but is never asked to serve or be promoted.
+	roleJoining
 )
 
 func (r role) String() string {
@@ -42,6 +45,8 @@ func (r role) String() string {
 		return "backup"
 	case rolePrimary:
 		return "coordinator"
+	case roleJoining:
+		return "joining"
 	default:
 		return "idle"
 	}
@@ -102,11 +107,21 @@ type Server struct {
 	invalidating map[uint64]bool           // log indexes whose invalidation round is running
 	epochs       map[string]uint64         // per client: invalidations it missed (its disconnect epoch)
 
-	// Coordinator only, per backup of the current view.
+	// Coordinator only, per backup or joining server of the current view.
 	match     map[string]uint64    // highest index known to be on the backup
 	next      map[string]uint64    // next index to send
 	confirmed map[string]time.Time // send time of the latest Replicate the backup accepted in this view
 	wake      map[string]chan struct{}
+	// caughtUp: joining servers that held every committed entry when last
+	// checked. From then on the coordinator commits nothing they lack, so
+	// they may become backups; reported to the view manager in each ping.
+	caughtUp map[string]bool
+
+	// trimmed is false while this server has been outside the view (idle,
+	// or just restarted). Its log may then end with uncommitted entries from
+	// an old view that no current coordinator has. The first Replicate it
+	// accepts drops them before it acknowledges anything (see Replicate).
+	trimmed bool
 
 	// Durability (storage.go). wal is nil for an in-memory server, and is
 	// closed and set to nil by Kill, so a killed server never writes again.
@@ -174,6 +189,7 @@ func newServer(name, vm string, ep transport.Endpoint, t common.Timing) *Server 
 		next:         make(map[string]uint64),
 		confirmed:    make(map[string]time.Time),
 		wake:         make(map[string]chan struct{}),
+		caughtUp:     make(map[string]bool),
 	}
 	s.cond = sync.NewCond(&s.mu)
 	return s
@@ -232,6 +248,11 @@ func (s *Server) pingLoop() {
 	for !s.dead.Load() {
 		s.mu.Lock()
 		args := common.PingArgs{Server: s.name, ViewNum: s.view.Num, LastIndex: s.lastIndex()}
+		if s.role == rolePrimary && s.ready {
+			for j := range s.caughtUp {
+				args.CaughtUp = append(args.CaughtUp, j)
+			}
+		}
 		s.mu.Unlock()
 		// Ping asynchronously so one lost ping doesn't delay the next.
 		go func() {
@@ -257,8 +278,10 @@ func (s *Server) updateView(v common.View) {
 
 	switch {
 	case v.Primary == s.name && wasReadyPrimary:
-		// Still coordinator; only the backup set shrank. The remaining
-		// backups' logs are prefixes of ours, so no activation is needed.
+		// Still coordinator; only membership changed (a backup left, a
+		// server joined, or a caught-up joiner became a backup). Backups'
+		// and caught-up joiners' logs are prefixes of ours, so no
+		// activation is needed.
 		s.startReplicatorsLocked()
 		s.advanceCommitLocked()
 	case v.Primary == s.name:
@@ -267,6 +290,8 @@ func (s *Server) updateView(v common.View) {
 		go s.activate(v.Clone())
 	case v.IsBackup(s.name):
 		s.setRoleLocked(roleBackup)
+	case v.IsJoining(s.name):
+		s.setRoleLocked(roleJoining)
 	default:
 		s.setRoleLocked(roleIdle)
 	}
@@ -276,7 +301,27 @@ func (s *Server) updateView(v common.View) {
 func (s *Server) setRoleLocked(r role) {
 	s.role = r
 	s.ready = false
+	if r == roleIdle {
+		// Out of the view: whatever we hold beyond our commit index may be
+		// stale by the time we rejoin.
+		s.trimmed = false
+	}
 	s.cond.Broadcast()
+}
+
+// trimLocked drops uncommitted entries left from before this server last
+// left the view (or crashed). Committed entries are kept: they are on every
+// later coordinator's log. Run before acknowledging the first Replicate of a
+// joining stint, so it never undoes an entry a coordinator counted.
+func (s *Server) trimLocked() {
+	if s.trimmed {
+		return
+	}
+	s.trimmed = true
+	if s.lastIndex() > s.commitIndex {
+		s.log = s.log[:s.commitIndex+1]
+		s.persistEntriesLocked(s.commitIndex, true, nil)
+	}
 }
 
 // adoptViewLocked moves to a newer view learned from that view's coordinator.
@@ -397,7 +442,8 @@ func (s *Server) appendLocked(e common.Entry) uint64 {
 	return e.Index
 }
 
-// advanceCommitLocked commits every entry that all backups of the view have.
+// advanceCommitLocked commits every entry that all backups of the view, and
+// all caught-up joining servers, have.
 func (s *Server) advanceCommitLocked() {
 	if s.role != rolePrimary || !s.ready {
 		return
@@ -406,6 +452,11 @@ func (s *Server) advanceCommitLocked() {
 	for _, b := range s.view.Backups {
 		if s.match[b] < c {
 			c = s.match[b]
+		}
+	}
+	for j := range s.caughtUp {
+		if s.match[j] < c {
+			c = s.match[j]
 		}
 	}
 	if c > s.commitIndex {

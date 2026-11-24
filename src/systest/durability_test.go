@@ -34,7 +34,8 @@ func TestBackupRecoversFromWAL(t *testing.T) {
 		t.Fatalf("setup: %s applied nothing before the crash", b)
 	}
 
-	r := c.Restart(b)
+	// Inspect what the WAL held before the server reconnects and rejoins.
+	r := c.Recover(b)
 	got, rst := r.AppliedEntries(), r.Status()
 	if rst.LastIndex != st.LastIndex {
 		t.Fatalf("restarted %s has last index %d; had %d", b, rst.LastIndex, st.LastIndex)
@@ -50,12 +51,20 @@ func TestBackupRecoversFromWAL(t *testing.T) {
 		t.Fatalf("Put after restart: %v", err)
 	}
 	c.CheckAppliedPrefix()
+
+	// Once started, it rejoins as a backup and catches up.
+	c.Resume(b)
+	c.WaitRejoined(b, 2*time.Second)
+	if _, err := ck.Put("notes", "after-rejoin", []byte("y")); err != nil {
+		t.Fatalf("Put after rejoin: %v", err)
+	}
+	c.CheckAppliedPrefix()
 }
 
 // The coordinator is killed mid-stream and restarted after failover. Its
 // recovered log may hold entries that never committed; it must still agree
-// with the new coordinator on every index both have applied, and it must not
-// act as coordinator again.
+// with the new coordinator on every index both have applied, and it must
+// come back only as a backup (after catching up), never as coordinator.
 func TestOldCoordinatorRecoversFromWAL(t *testing.T) {
 	c := NewCluster(t, 3, 31)
 	c.WaitServing(2 * time.Second)
@@ -80,21 +89,26 @@ func TestOldCoordinatorRecoversFromWAL(t *testing.T) {
 	c.Kill(old)
 	before := c.Servers[old].Status()
 
-	r := c.Restart(old)
-	close(stop)
-	<-done
-
+	// Inspect what the WAL held before the server reconnects.
+	r := c.Recover(old)
 	if st := r.Status(); st.LastIndex != before.LastIndex || st.Role != "idle" {
 		t.Fatalf("restarted %s: %+v; want last index %d and idle", old, st, before.LastIndex)
 	}
 	if st := r.Status(); st.Applied == 0 {
 		t.Fatalf("restarted %s applied nothing", old)
 	}
+	c.Resume(old)
+	close(stop)
+	<-done
+
+	c.WaitRejoined(old, 2*time.Second)
 	if _, err := c.Clerk("after").Put("notes", "after", []byte("x")); err != nil {
 		t.Fatalf("Put after restart: %v", err)
 	}
-	if v := c.View(); v.Primary == old {
-		t.Fatalf("restarted %s became coordinator again: %+v", old, v)
+	for _, v := range c.VM.History() {
+		if v.Primary == old && v.Num > 1 {
+			t.Fatalf("restarted %s became coordinator again: %+v", old, v)
+		}
 	}
 	c.CheckAppliedPrefix()
 }
