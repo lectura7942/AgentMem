@@ -16,6 +16,8 @@ package viewmgr
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,26 +35,60 @@ type ViewManager struct {
 	lastIndex map[string]uint64
 	history   []common.View
 	dead      atomic.Bool
+	dir       string // where the current view is saved; "" for in memory (storage.go)
 }
 
-// New creates a view manager whose first view has servers[0] as coordinator
-// and the rest as backups. All servers start empty, so they agree.
+// New creates an in-memory view manager whose first view has servers[0] as
+// coordinator and the rest as backups. All servers start empty, so they
+// agree.
 func New(servers []string, t common.Timing) *ViewManager {
-	if len(servers) == 0 {
-		panic("viewmgr: need at least one server")
+	vm, err := NewWithOptions(servers, t, Options{})
+	if err != nil {
+		panic(err) // unreachable without a Dir
 	}
+	return vm
+}
+
+// NewWithOptions is New with persistence. If opts.Dir holds a saved view
+// (the view manager crashed and restarted), it continues from that view and
+// servers is ignored; otherwise it starts at view 1 and saves it.
+func NewWithOptions(servers []string, t common.Timing, opts Options) (*ViewManager, error) {
 	vm := &ViewManager{
 		t:         t,
 		lastPing:  make(map[string]time.Time),
 		lastIndex: make(map[string]uint64),
+		dir:       opts.Dir,
 	}
-	vm.view = common.View{Num: 1, Primary: servers[0], Backups: append([]string(nil), servers[1:]...)}
+	saved, ok := false, false
+	if vm.dir != "" {
+		if err := os.MkdirAll(vm.dir, 0o755); err != nil {
+			return nil, err
+		}
+		v, found, err := loadView(vm.dir)
+		if err != nil {
+			return nil, fmt.Errorf("viewmgr: %w", err)
+		}
+		if found {
+			vm.view, saved, ok = v, true, true
+		}
+	}
+	if !ok {
+		if len(servers) == 0 {
+			return nil, errors.New("viewmgr: need at least one server")
+		}
+		vm.view = common.View{Num: 1, Primary: servers[0], Backups: append([]string(nil), servers[1:]...)}
+	}
+	if vm.dir != "" && !saved {
+		if err := saveView(vm.dir, vm.view); err != nil {
+			return nil, fmt.Errorf("viewmgr: %w", err)
+		}
+	}
 	vm.history = []common.View{vm.view.Clone()}
 	now := time.Now()
-	for _, s := range servers {
+	for _, s := range append(vm.view.Members(), vm.view.Joining...) {
 		vm.lastPing[s] = now // grace period before the first ping
 	}
-	return vm
+	return vm, nil
 }
 
 // Start runs the failure detector in the background.
@@ -65,7 +101,14 @@ func (vm *ViewManager) Start() {
 	}()
 }
 
-func (vm *ViewManager) Kill() { vm.dead.Store(true) }
+// Kill simulates a crash-stop. It takes the lock, so once it returns no
+// handler is midway through a view change; every handler rechecks dead after
+// locking, so a killed view manager never saves another view.
+func (vm *ViewManager) Kill() {
+	vm.dead.Store(true)
+	vm.mu.Lock() // waits for any handler midway through a view change
+	defer vm.mu.Unlock()
+}
 
 // Ping records that a server is alive and returns the current view. A ping
 // from the current coordinator may report joining servers as caught up,
@@ -76,6 +119,9 @@ func (vm *ViewManager) Ping(args *common.PingArgs, reply *common.PingReply) erro
 	}
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
+	if vm.dead.Load() {
+		return errDead // killed while we waited for the lock
+	}
 	vm.lastPing[args.Server] = time.Now()
 	vm.lastIndex[args.Server] = args.LastIndex
 	if args.Server == vm.view.Primary && args.ViewNum == vm.view.Num && len(args.CaughtUp) > 0 {
@@ -114,8 +160,17 @@ func (vm *ViewManager) History() []common.View {
 	return out
 }
 
+// setViewLocked makes the next view current, saving it to disk first so a
+// restart can never forget a view someone has seen.
 func (vm *ViewManager) setViewLocked(primary string, backups, joining []string) {
-	vm.view = common.View{Num: vm.view.Num + 1, Primary: primary, Backups: backups, Joining: joining}
+	v := common.View{Num: vm.view.Num + 1, Primary: primary, Backups: backups, Joining: joining}
+	if vm.dir != "" {
+		if err := saveView(vm.dir, v); err != nil {
+			// A disk error is outside our failure model.
+			panic(fmt.Sprintf("viewmgr: save view %d: %v", v.Num, err))
+		}
+	}
+	vm.view = v
 	vm.history = append(vm.history, vm.view.Clone())
 }
 
@@ -142,6 +197,9 @@ func (vm *ViewManager) promoteJoinersLocked(caughtUp []string) {
 func (vm *ViewManager) tick() {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
+	if vm.dead.Load() {
+		return
+	}
 	now := time.Now()
 	alive := func(s string) bool { return now.Sub(vm.lastPing[s]) <= vm.t.DeadTimeout }
 	filter := func(names []string) []string {
