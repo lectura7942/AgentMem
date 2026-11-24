@@ -109,11 +109,17 @@ func TestOldCoordinatorRecoversFromWAL(t *testing.T) {
 				}
 			}()
 			time.Sleep(150 * time.Millisecond)
+			// With checkpoints, kill it only once it has taken one, so it
+			// recovers from snapshot + WAL (writes take a while to add up).
+			deadline := time.Now().Add(5 * time.Second)
+			for mode.checkpointEvery > 0 && c.Servers[old].Status().LogStart <= 1 {
+				if time.Now().After(deadline) {
+					t.Fatalf("setup: %s never took a checkpoint: %+v", old, c.Servers[old].Status())
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 			c.Kill(old)
 			before := c.Servers[old].Status()
-			if mode.checkpointEvery > 0 && before.LogStart <= 1 {
-				t.Fatalf("setup: %s never took a checkpoint: %+v", old, before)
-			}
 
 			// Inspect what the disk held before the server reconnects.
 			r := c.Recover(old)
