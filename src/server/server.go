@@ -130,16 +130,24 @@ type Server struct {
 	walDir     string // where the WAL and the snapshot file live
 	syncWrites bool
 	walCommit  uint64 // highest commit record written
+	// checkpointEvery: take a checkpoint once this many entries were applied
+	// since the last one (checkpoint.go). 0 never checkpoints.
+	checkpointEvery uint64
 }
 
 // Options configure a server's persistence.
 type Options struct {
-	// Dir holds the server's WAL. Empty keeps everything in memory, so
-	// nothing survives a crash.
+	// Dir holds the server's WAL and snapshot. Empty keeps everything in
+	// memory, so nothing survives a crash.
 	Dir string
 	// NoSync skips fsync. Entries still reach the OS, which is enough for an
 	// in-process crash but not a machine crash; for benchmarks only.
 	NoSync bool
+	// CheckpointEvery: with a Dir, write the applied state as a snapshot and
+	// drop the log entries it covers, from memory and from the WAL, once this
+	// many entries were applied since the last checkpoint. 0 never
+	// checkpoints, so the log and the WAL keep every entry.
+	CheckpointEvery uint64
 }
 
 // New returns an in-memory server.
@@ -175,6 +183,7 @@ func NewWithOptions(name, vm string, ep transport.Endpoint, t common.Timing, opt
 		return nil, fmt.Errorf("server %s: %w", name, err)
 	}
 	s.wal, s.walDir, s.syncWrites = w, opts.Dir, !opts.NoSync
+	s.checkpointEvery = opts.CheckpointEvery
 	s.log = append(s.log, rec.entries...)
 	s.walCommit = rec.commit
 	s.commitIndex = rec.commit
@@ -399,6 +408,7 @@ func (s *Server) applyCommittedLocked() {
 			s.startInvalidationLocked(e)
 		}
 	}
+	s.maybeCheckpointLocked()
 }
 
 // recordDup notes e as its client's latest write. Seqs only grow per client,
