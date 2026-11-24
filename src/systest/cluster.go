@@ -28,6 +28,8 @@ type Cluster struct {
 	// Dirs holds each server's data directory (its WAL). It outlives the
 	// server, so Restart can recover from it.
 	Dirs map[string]string
+	// VMDir holds the view manager's saved view, so RestartVM can recover it.
+	VMDir string
 
 	mu     sync.Mutex
 	clerks []*client.Clerk // closed on Shutdown
@@ -57,8 +59,8 @@ func NewClusterWithTiming(t testing.TB, n int, seed int64, timing common.Timing)
 	for i := 1; i <= n; i++ {
 		c.Names = append(c.Names, fmt.Sprintf("s%d", i))
 	}
-	c.VM = viewmgr.New(c.Names, c.Timing)
-	c.Net.AddNode(vmName, c.VM)
+	c.VMDir = t.TempDir()
+	c.VM = c.newVM()
 	for _, name := range c.Names {
 		// Registered before t.Cleanup(c.Shutdown), so (cleanups run last
 		// first) the directory is removed only after every server is killed.
@@ -95,6 +97,32 @@ func (c *Cluster) Clerk(id string) *client.Clerk {
 	c.clerks = append(c.clerks, ck)
 	c.mu.Unlock()
 	return ck
+}
+
+// newVM builds the view manager on its data directory, recovering a saved
+// view if there is one, and registers it on the network.
+func (c *Cluster) newVM() *viewmgr.ViewManager {
+	c.t.Helper()
+	vm, err := viewmgr.NewWithOptions(c.Names, c.Timing, viewmgr.Options{Dir: c.VMDir})
+	if err != nil {
+		c.t.Fatalf("start view manager: %v", err)
+	}
+	c.Net.AddNode(vmName, vm)
+	return vm
+}
+
+// KillVM crash-stops the view manager. Its saved view stays on disk.
+func (c *Cluster) KillVM() {
+	c.Net.SetEnabled(vmName, false)
+	c.VM.Kill()
+}
+
+// RestartVM brings the view manager back from its saved view.
+func (c *Cluster) RestartVM() {
+	c.t.Helper()
+	c.VM = c.newVM()
+	c.Net.SetEnabled(vmName, true)
+	c.VM.Start()
 }
 
 // newServer builds server name on its data directory, recovering whatever
