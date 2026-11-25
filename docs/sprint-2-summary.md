@@ -35,7 +35,7 @@ Changes from the proposal:
 - The client renews its cache lease, instead of relying on coordinator heartbeats. It sends KeepAlives and trusts its cache until CacheLease after the send time of the last one answered, so message delays can only shorten the lease. The coordinator answers KeepAlives only while its own read lease holds. We raised PromotionWait from 150 to 250 ms (> LeaseTimeout + CacheLease) so a new coordinator outlasts every lease the old one granted.
 - A client that misses an invalidation is marked disconnected by bumping its `disconnect epoch` at the coordinator. Every KeepAlive and cached Get reply carries the epoch, so the client clears its cache as soon as it reconnects, rather than serving stale values until its lease runs out.
 - A key is either a plain value or a list, and using it as the other type is refused. This keeps a key's version unambiguous: Append returns the item's index, which is the list's version.
-- A server restarted from disk also waits PromotionWait before serving, not only a newly promoted one, even when it returns into view 1. After a full restart, its earlier incarnation may have coordinated that same view and granted lease it no longer remembers.
+- A server restarted from disk also waits PromotionWait before serving, not only a newly promoted one, even when it returns into view 1. After a full restart, its earlier incarnation may have coordinated that same view and granted leases it no longer remembers.
 
 ## 3. Correctness testing (Goal 2)
 
@@ -46,23 +46,13 @@ All faults are injected through the in-memory transport (drop, duplicate, delay/
 - Recovery (property 10): a server rebuilt from WAL, checkpoint + WAL, or snapshot transfer must have the same StateHash (keys, lists, duplicate table) as a server that never crashed, at the same log index.
 - Rejoin and state transfer (properties 3, 10): a restarted backup rejoins as `joining`, catches up from the log or, when far behind, by snapshot. It then holds every acknowledged write alone after the other two servers are killed. A partitioned old coordinator drops its uncommitted entries when it rejoins.
 - View manager crash: while it is down, reads and writes continue in the current view, and no failover happens. After it restarts, it continues from the saved view, never reuses a view number, and fails over, with writes resuming within DeadTimeout + PromotionWait plus slack.
-- Durability at full restart (property 1b): all servers crash mid-stream and restart, with checkpoints on and off. E every acknowledged write must survive and apply exactly once.
+- Durability at full restart (property 1b): all servers crash mid-stream and restart, with checkpoints on and off. Every acknowledged write must survive and apply exactly once.
 
-To check that the tests can actually fail, we broke the code on purpose. For example, we made backups skip their WAL write to check the WAL recovery test. We left the duplicate table out of checkpoints to check for checkpoint recovery test.
+To check that the tests can actually fail, we broke the code on purpose. For example, we made backups skip their WAL write to check the WAL recovery test. We left the duplicate table out of checkpoints to check for checkpoint recovery test. With the duplicate table disabled, Porcupine reports a non-linearizable history. With the read lease and step-down both removed, the view-manager cut-off test fails. Without dropping stale uncommitted entries on rejoin, the stale-entry test fails. Without saving views to disk, the view manager restart tests fail.
 
 New unit tests cover WAL replay and torn-tail handling, checkpoint and snapshot recovery, StateHash, and the view manager's saved views.
 
 ## 4. Performance evaluation (Goal 2)
-
-Metrics:
-
-- Read latency p50/p99 for StrongGet, a cache hit, and a cache miss
-- Cache hit rate
-- Write latency against the number of backups (0/1/2) and against how many agents cache the key
-- Throughput as agents grow from 1 to 64
-- The failover window (crash to first successful write)
-- Recovery time against log length, with and without checkpoints.
-- Checkpoint overhead on throughput at different checkpoint intervals
 
 Every message gets a fixed 1 ms delay each way, and every write is fsynced unless marked "fsync off". We ran the benchmarks on two machines: WSL2, where fsync is slow (about 7 ms), and an Apple M2 Mac running macOS, where it takes about 2.9 ms. Comparisons within a column matter more than absolute values.
 
@@ -114,4 +104,5 @@ Not started. The demo is a planner, two workers and a critic answering a laptop-
 
 ## 8. Risks and questions for course staff
 
+- **Risk:** writes slow down sharply under load. Each fsync happens while holding the server lock, so writes are serialized. At 32 and 64 agents on WSL2, Puts take longer than the 5 s client timeout. On macOS, throughput drops from 315 ops/s at 32 agents to 80 at 64, with p99 at 2.5 s. The demo uses only four agents, so it is not at risk, but the throughput benchmark cannot report 32 and 64 agents on WSL2.
 - **Question:** should we aim to recover the write performance we lost to durability? Fsyncing every entry before it counts made writes about 4× slower than in Sprint 1, and throughput now peaks near 110 ops/s instead of 4670. One idea is batching several entries per fsync (group commit), but that changes the write path late in the project. Or is it enough to explain this as cost of durability?
