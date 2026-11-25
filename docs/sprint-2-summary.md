@@ -4,7 +4,7 @@
 |---|---|
 | **Partner 1** | Mahek Vora, mbvora |
 | **Partner 2** | Jieun Kwon, jieunk |
-| **Commit summarized** | [TODO] |
+| **Commit summarized** | `6b7f4d8` (Merge PR #5) |
 
 ## 1. Sprint goals and status
 
@@ -111,3 +111,5 @@ Not started. The demo is a planner, two workers and a critic answering a laptop-
 | Benchmark plots and final numbers | Shared |
 
 ## 8. Risks and questions for course staff
+
+- **Question:** should we aim to recover the write performance we lost to durability? Fsyncing every entry before it counts made writes about 4× slower than in Sprint 1, and throughput now peaks near 110 ops/s instead of 4670. One idea is batching several entries per fsync (group commit), but that changes the write path late in the project. Or is it enough to explain this as cost of durability?
