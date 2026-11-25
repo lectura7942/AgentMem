@@ -296,6 +296,100 @@ func BenchmarkWriteLatency(b *testing.B) {
 	}
 }
 
+// === Checkpoint overhead ===
+
+// BenchmarkCheckpointOverhead measures Put throughput at different checkpoint
+// intervals (every=0 is checkpoints off, the baseline). Each checkpoint
+// encodes the whole applied state, writes it, and rewrites the WAL, all while
+// holding the server's lock, so shorter intervals cost throughput and show
+// up in tail latency (the writes that wait behind a checkpoint).
+//
+// It runs with fsync on (the real configuration) and off. With fsync on,
+// every write already pays an fsync under the same lock, which hides most of
+// a checkpoint's cost; with it off, the checkpoint's own cost shows. For the
+// cost of a single checkpoint, see BenchmarkCheckpoint in package server.
+//
+// 16 agents write over a fixed set of 1000 keys, preloaded before the timer
+// starts, so every checkpoint encodes a state of the same size. checkpoints
+// is how many the coordinator took during the timed run; run long enough
+// (e.g. -benchtime 3000x) that the largest interval fires several times.
+func BenchmarkCheckpointOverhead(b *testing.B) {
+	for _, fsync := range []bool{true, false} {
+		for _, every := range []uint64{0, 100, 1000} {
+			b.Run(fmt.Sprintf("fsync=%v/every=%d", fsync, every), func(b *testing.B) {
+				benchCheckpointOverhead(b, every, !fsync)
+			})
+		}
+	}
+}
+
+func benchCheckpointOverhead(b *testing.B, every uint64, noSync bool) {
+	const agents, keys = 16, 1000
+	value := make([]byte, 64)
+	c := NewClusterWithOptions(b, 3, 1, ClusterOptions{CheckpointEvery: every, NoSync: noSync})
+	c.WaitServing(2 * time.Second)
+	clerks := make([]*client.Clerk, agents)
+	for a := range clerks {
+		clerks[a] = c.Clerk(fmt.Sprintf("agent%d", a))
+	}
+
+	// Preload the keys concurrently and without the hop delay, so only the
+	// timed run is slowed down by it.
+	var load sync.WaitGroup
+	for a := range clerks {
+		load.Add(1)
+		go func(a int) {
+			defer load.Done()
+			for k := a; k < keys; k += agents {
+				if _, err := clerks[a].Put("notes", fmt.Sprintf("k%d", k), value); err != nil {
+					b.Errorf("preload Put: %v", err) // Fatalf may only be called from the benchmark goroutine
+					return
+				}
+			}
+		}(a)
+	}
+	load.Wait()
+	if b.Failed() {
+		return
+	}
+	c.Net.SetFaults(transport.Faults{MinDelay: benchHopDelay, MaxDelay: benchHopDelay})
+	coord := c.Servers[c.View().Primary]
+	startLog := coord.Status().LogStart
+
+	var lat latencies
+	var next atomic.Int64 // index of the next operation; agents share b.N operations
+	var wg sync.WaitGroup
+	b.ResetTimer()
+	for a := range clerks {
+		wg.Add(1)
+		go func(a int) {
+			defer wg.Done()
+			for {
+				i := next.Add(1)
+				if i > int64(b.N) {
+					return
+				}
+				start := time.Now()
+				if _, err := clerks[a].Put("notes", fmt.Sprintf("k%d", i%keys), value); err != nil {
+					b.Errorf("agent%d Put: %v", a, err)
+					return
+				}
+				lat.add(time.Since(start))
+			}
+		}(a)
+	}
+	wg.Wait()
+	b.StopTimer()
+
+	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
+	lat.report(b, time.Microsecond, "us")
+	checkpoints := 0.0
+	if every > 0 {
+		checkpoints = float64(coord.Status().LogStart-startLog) / float64(every)
+	}
+	b.ReportMetric(checkpoints, "checkpoints")
+}
+
 // === Throughput ===
 
 // BenchmarkThroughput measures total Put throughput as concurrent agents grow from 1 to 64.
