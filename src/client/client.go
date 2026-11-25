@@ -226,7 +226,16 @@ func (c *Clerk) observeLocked(view, epoch uint64) bool {
 // renewLeaseLocked extends the lease from the send time of a request the
 // coordinator answered OK. Using the send time, not the receive time, keeps
 // the lease safe when the reply is delayed.
+//
+// If the lease already ran out, the cache is cleared first: once the lease
+// is gone, nothing cached may be trusted again, even if a renewal arrives
+// before the next Get would have cleared it. The disconnect epoch can't
+// always flag those entries: a coordinator restarted from disk into the
+// same view starts its epochs from zero.
 func (c *Clerk) renewLeaseLocked(sent time.Time) {
+	if !time.Now().Before(c.leaseUntil) {
+		clear(c.cache)
+	}
 	if until := sent.Add(c.CacheLease); until.After(c.leaseUntil) {
 		c.leaseUntil = until
 	}

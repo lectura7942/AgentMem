@@ -153,8 +153,14 @@ func (s *Server) activate(v common.View) {
 	// coordinator's log may be a write whose client is about to retry it.
 	s.rebuildTentativeLocked()
 
+	// Wait out the leases an earlier coordinator granted (step 4 and 5
+	// above). Only a fresh view 1 has no earlier coordinator. A server
+	// restarted from disk may return into its own old view, even view 1,
+	// after every server crashed: its earlier incarnation then granted read
+	// and cache leases it no longer knows about (its table of cachers and
+	// their epochs is gone), so it must wait them out too.
 	s.readyAt = time.Now()
-	if v.Num > 1 { // view 1 has no earlier coordinator to wait out
+	if v.Num > 1 || s.restarted {
 		s.readyAt = s.readyAt.Add(s.t.PromotionWait)
 	}
 	s.ready = true
@@ -190,6 +196,13 @@ func (s *Server) FetchLog(args *common.FetchLogArgs, reply *common.FetchLogReply
 		reply.Err = common.ErrWrongServer
 		return nil
 	}
+	// A backup restarted into the view it crashed in (after every server
+	// crashed) drops its stale uncommitted entries now, before reporting
+	// LastIndex: the coordinator takes that as how far we match its log, and
+	// would otherwise count entries the first Replicate is about to trim.
+	// Safe: the activating coordinator holds every acknowledged write in its
+	// own log, which is never trimmed, and re-sends what we drop.
+	s.trimLocked()
 	// Never return snapshot placeholders. (A new coordinator's log already
 	// reaches past any backup's snapshot index, since snapshots only cover
 	// committed entries, so this clamp is a safeguard.)

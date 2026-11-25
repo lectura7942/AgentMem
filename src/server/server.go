@@ -16,6 +16,8 @@ package server
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -124,6 +126,11 @@ type Server struct {
 	// accepts drops them before it acknowledges anything (see Replicate).
 	trimmed bool
 
+	// restarted: this server was rebuilt from an existing data directory,
+	// so an earlier incarnation of it may have been coordinator, possibly of
+	// the very view it returns into. See activate.
+	restarted bool
+
 	// Durability (storage.go). wal is nil for an in-memory server, and is
 	// closed and set to nil by Kill, so a killed server never writes again.
 	wal        *wal
@@ -167,6 +174,10 @@ func NewWithOptions(name, vm string, ep transport.Endpoint, t common.Timing, opt
 	s := newServer(name, vm, ep, t)
 	if opts.Dir == "" {
 		return s, nil
+	}
+	// An existing WAL means an earlier incarnation ran on this directory.
+	if _, err := os.Stat(filepath.Join(opts.Dir, walFile)); err == nil {
+		s.restarted = true
 	}
 	// A snapshot, if any, comes first; the WAL continues from its index.
 	snap, err := readSnapshotFile(opts.Dir)
