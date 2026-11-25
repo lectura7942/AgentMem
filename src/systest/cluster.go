@@ -198,6 +198,18 @@ func (c *Cluster) Recover(name string) *server.Server {
 	return s
 }
 
+// RecoverAll rebuilds every killed server from its disk, after all of them
+// crashed (property 1b). Unlike Recover it does not wait for the view
+// manager to drop them: with no live server left it keeps the last view, so
+// the servers return into it, the old coordinator included. Resume starts
+// each one.
+func (c *Cluster) RecoverAll() {
+	c.t.Helper()
+	for _, name := range c.Names {
+		c.Servers[name] = c.newServer(name)
+	}
+}
+
 // Resume reconnects and starts a server returned by Recover.
 func (c *Cluster) Resume(name string) {
 	c.Net.SetEnabled(name, true)
