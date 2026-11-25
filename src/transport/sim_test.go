@@ -131,3 +131,23 @@ func TestDelayReorders(t *testing.T) {
 		t.Fatal("20 concurrent delayed calls finished in send order; expected reordering")
 	}
 }
+
+func TestCutSingleLink(t *testing.T) {
+	n, _ := setup()
+	n.AddNode("other", &echo{})
+	var r EchoReply
+	n.Cut("cli", "srv")
+	if err := n.Endpoint("cli").Call("srv", "Echo", &EchoArgs{"x"}, &r); !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("cut link: %v", err)
+	}
+	if err := n.Endpoint("cli").Call("other", "Echo", &EchoArgs{"x"}, &r); err != nil {
+		t.Fatalf("cli -> other should still work: %v", err)
+	}
+	if err := n.Endpoint("other").Call("srv", "Echo", &EchoArgs{"x"}, &r); err != nil {
+		t.Fatalf("other -> srv should still work: %v", err)
+	}
+	n.Heal()
+	if err := n.Endpoint("cli").Call("srv", "Echo", &EchoArgs{"x"}, &r); err != nil {
+		t.Fatalf("after heal: %v", err)
+	}
+}

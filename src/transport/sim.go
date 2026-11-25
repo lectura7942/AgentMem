@@ -44,7 +44,8 @@ type Network struct {
 	rng      *rand.Rand
 	nodes    map[string]reflect.Value
 	disabled map[string]bool
-	group    map[string]int // partition group; nodes not listed are in group 0
+	group    map[string]int     // partition group; nodes not listed are in group 0
+	cut      map[[2]string]bool // single links cut in both directions (Cut)
 	faults   Faults
 	timeout  time.Duration
 	calls    atomic.Int64
@@ -56,6 +57,7 @@ func NewNetwork(seed int64) *Network {
 		nodes:    make(map[string]reflect.Value),
 		disabled: make(map[string]bool),
 		group:    make(map[string]int),
+		cut:      make(map[[2]string]bool),
 		timeout:  50 * time.Millisecond,
 	}
 }
@@ -94,8 +96,24 @@ func (n *Network) Partition(groups ...[]string) {
 	}
 }
 
-// Heal removes all partitions.
-func (n *Network) Heal() { n.Partition() }
+// Cut blocks the single link between a and b in both directions, leaving
+// each able to reach everyone else. Unlike Partition, this can express a
+// non-transitive failure, e.g. a coordinator that lost only its link to the
+// view manager. Heal removes cuts too.
+func (n *Network) Cut(a, b string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.cut[[2]string{a, b}] = true
+	n.cut[[2]string{b, a}] = true
+}
+
+// Heal removes all partitions and cut links.
+func (n *Network) Heal() {
+	n.Partition()
+	n.mu.Lock()
+	n.cut = make(map[[2]string]bool)
+	n.mu.Unlock()
+}
 
 func (n *Network) SetFaults(f Faults) {
 	n.mu.Lock()
@@ -113,7 +131,7 @@ func (n *Network) Endpoint(name string) Endpoint {
 }
 
 func (n *Network) reachableLocked(a, b string) bool {
-	return !n.disabled[a] && !n.disabled[b] && n.group[a] == n.group[b]
+	return !n.disabled[a] && !n.disabled[b] && n.group[a] == n.group[b] && !n.cut[[2]string{a, b}]
 }
 
 func (n *Network) reachable(a, b string) bool {
