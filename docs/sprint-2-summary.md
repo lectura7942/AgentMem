@@ -1,56 +1,113 @@
-# P3 Sprint Summary Template
+# P3 Sprint 2 Summary: AgentMem
 
-Use this template for both sprint summaries. For each sprint, commit a single summary to your GitHub repo and mark all partners. Please keep your submission under two pages.
-
-| **Sprint** | [1 or 2] |
+| **Sprint** | 2 |
 |---|---|
-| **Partner 1** | [Name, Andrew ID] |
-| **Partner 2** | [Name, Andrew ID] |
-| **Commit summarized** | [Commit hash of the state this summary describes] |
+| **Partner 1** | Mahek Vora, mbvora |
+| **Partner 2** | Jieun Kwon, jieunk |
+| **Commit summarized** | [TODO] |
 
 ## 1. Sprint goals and status
 
-*Summarize your goals and their status for the sprint that just ended.*
-
 | **Goal** | **Status** |
 |---|---|
-
-*For any goal not done, say briefly why and what you will do about it.*
+| State transfer to a new or restarted backup; view manager re-adds it only after the transfer | Done |
+| View manager WAL, so it can recover after a crash | Done |
+| Client cache with callback invalidation, disconnect handling, cache reset on view change | Done |
+| Backup WAL, checkpoints, log truncation, restart recovery; coordinator WAL before acknowledging | Done |
+| Duplicate table (exactly-once), Append and Scan | Done |
+| Porcupine linearizability checker | Done |
+| Passing tests for properties 2, 4, 5, 6, 8, 10 | Done |
+| Benchmark code for the remaining metrics | Done |
+| Passing test for property 1b (kill all servers, then restart) | Done |
 
 ## 2. Core component (Goal 1)
 
-*In 1-2 paragraphs, explain the current status of your core component. Some things you should highlight are the following:*
+All core components work end to end. Key design decisions this sprint:
 
-- *What design decisions did you make, and why?*
-- *Did you make any changes to your specification from your proposal? If so, why?*
-- *How do you plan on implementing the remaining parts of your core component?*
+- The duplicate table is built by applying log entries. Every replica already holds it, so exactly-once survives failover with no extra state to transfer. The coordinator also tracks writes that are logged but not yet committed. A retry that arrives before the original commits (or at a new coordinator that inherited the entry) waits for it instead of being logged twice.
+- Every server, coordinator included, fsyncs each entry to its WAL before it counts as stored. Acknowledged writes survive even if all servers crash.
+- Servers checkpoint periodically (keys plus duplicate table) and drop the covered log entries. Recovery time then depends on the checkpoint interval, not on log length.
+- A restarted server rejoins as `joining`. It first drops uncommitted entries from before the crash. The coordinator then catches it up from the log, or with a snapshot if those entries were already dropped. The view manager makes it a backup only once it holds every committed entry, so a server with a stale log is never promoted or counted toward a write's acks.
+- The view manager saves each view to disk before announcing it, so it can recover after a crash.
+
+Changes from the proposal:
+
+- The client renews its cache lease, instead of relying on coordinator heartbeats. It sends KeepAlives and trusts its cache until CacheLease after the send time of the last one answered, so message delays can only shorten the lease. The coordinator answers KeepAlives only while its own read lease holds. We raised PromotionWait from 150 to 250 ms (> LeaseTimeout + CacheLease) so a new coordinator outlasts every lease the old one granted.
+- A client that misses an invalidation is marked disconnected by bumping its `disconnect epoch` at the coordinator. Every KeepAlive and cached Get reply carries the epoch, so the client clears its cache as soon as it reconnects, rather than serving stale values until its lease runs out.
+- A key is either a plain value or a list, and using it as the other type is refused. This keeps a key's version unambiguous: Append returns the item's index, which is the list's version.
+- A server restarted from disk also waits PromotionWait before serving, not only a newly promoted one, even when it returns into view 1. After a full restart, its earlier incarnation may have coordinated that same view and granted lease it no longer remembers.
 
 ## 3. Correctness testing (Goal 2)
 
-*In 1-2 paragraphs, explain the progress of your correctness testing. How have you begun to implement correctness tests, and how have you verified that your tests capture relevant aspects of your specification?*
+All faults are injected through the in-memory transport (drop, duplicate, delay/reorder, partition) and by killing servers and the view manager, which restart on their own data directories. Each test checks a property from the specification. 
+- Linearizability (property 2): a Porcupine model of Put/StrongGet/CAS/Append/Scan checks histories recorded on a lossy network (drops, duplicates, reordering) while a nemesis crashes and restarts the coordinator or a backup and partitions the coordinator. A second test cuts the coordinator off from the view manager only.
+- Cache (properties 4, 5, 6): a Get after an acknowledged Put must see it; a partitioned agent serves stale data for at most CacheLease; no agent serves a value cached in an older view. 
+- Exactly-once (property 8): with 30% of replies dropped and requests duplicated, the i-th write must return version/index i, including when a retry crosses a failover. 
+- Recovery (property 10): a server rebuilt from WAL, checkpoint + WAL, or snapshot transfer must have the same StateHash (keys, lists, duplicate table) as a server that never crashed, at the same log index.
+- Rejoin and state transfer (properties 3, 10): a restarted backup rejoins as `joining`, catches up from the log or, when far behind, by snapshot. It then holds every acknowledged write alone after the other two servers are killed. A partitioned old coordinator drops its uncommitted entries when it rejoins.
+- View manager crash: while it is down, reads and writes continue in the current view, and no failover happens. After it restarts, it continues from the saved view, never reuses a view number, and fails over, with writes resuming within DeadTimeout + PromotionWait plus slack.
+- Durability at full restart (property 1b): all servers crash mid-stream and restart, with checkpoints on and off. E every acknowledged write must survive and apply exactly once.
+
+To check that the tests can actually fail, we broke the code on purpose. For example, we made backups skip their WAL write to check the WAL recovery test. We left the duplicate table out of checkpoints to check for checkpoint recovery test.
+
+New unit tests cover WAL replay and torn-tail handling, checkpoint and snapshot recovery, StateHash, and the view manager's saved views.
 
 ## 4. Performance evaluation (Goal 2)
 
-*Which metrics do you measure, and which parameters do you vary (for example load, cluster size, or fault rate)? What is the status of your benchmark code? For Sprint 2, include preliminary results as a small table or graph. Also tell us how to run the benchmarks.*
+Metrics:
+
+- Read latency p50/p99 for StrongGet, a cache hit, and a cache miss
+- Cache hit rate
+- Write latency against the number of backups (0/1/2) and against how many agents cache the key
+- Throughput as agents grow from 1 to 64
+- The failover window (crash to first successful write)
+- Recovery time against log length, with and without checkpoints.
+- Checkpoint overhead on throughput at different checkpoint intervals
+
+Every message gets a fixed 1 ms delay each way, and every write is fsynced unless marked "fsync off". Results are on WSL2, where fsync is slow (about 7 ms), so comparisons matter more than absolute values.
+
+Preliminary results:
+
+| Metric | Result |
+|---|---|
+| Read latency p50 (p99): cache hit / cache miss / StrongGet | 0.18 µs (0.43) / 2.9 ms (4.6) / 2.6 ms (4.1) |
+| Cache hit rate at 50 / 90 / 99% reads | 21 / 62 / 100% |
+| Write latency p50 (p99): 0 / 1 / 2 backups | 10.6 (13.6) / 22.6 (30.8) / 23.8 (29.7) ms |
+| Write latency p50 (p99): 0 / 16 / 64 agents caching the key | 22.9 (38.5) / 26.1 (34.1) / 29.6 (48.4) ms |
+| Throughput, 1 / 8 / 16 agents | 41 / 111 / 76 ops/s (32 and 64 agents: Puts exceed the 5 s client timeout) |
+| Failover window (kill to first write) | p50 414 ms, p99 435 ms (lower bound DeadTimeout + PromotionWait = 350 ms) |
+| Recovery at 100k entries: WAL only / checkpoint every 1k (worst case) | 167 ms / 12.6 ms |
+| One checkpoint, 1k / 100k keys: fsync on | 27 ms / 215 ms |
+| One checkpoint, 1k / 100k keys: fsync off | 1.9 ms / 136 ms |
+| Throughput cost, checkpoint every 100 / 1,000 (30 / 2 checkpoints in 3,000 writes): fsync on | −6% / within noise (baseline 103 ops/s) |
+| Throughput cost, checkpoint every 100 / 1,000 (30 / 2 checkpoints in 3,000 writes): fsync off | within noise / within noise (baseline 1,646 ops/s; p99 14.5 to 17.7 ms at every 100) |
+
+Compared with Sprint 1, writes are about 4× slower (6.1 to 24 ms at 2 backups) because the coordinator and each backup now fsync every entry before it counts. Throughput falls the most: in Sprint 1 it reached 4,670 ops/s at 64 agents, and now it peaks near 110 ops/s, because each fsync happens while holding the server lock, so writes are serialized. The failover window grew from 271 ms because PromotionWait went from 150 to 250 ms.
+
+Run from `src/`:
+```bash
+go test ./systest -run '^$' -bench 'ReadLatency|CacheHitRate|InvalidationFanout|WriteLatency|Throughput|FailoverWindow' -benchtime 300x   # cluster metrics
+go test ./systest -run '^$' -bench CheckpointOverhead -benchtime 3000x      # checkpoint throughput cost (every 1,000 needs > 1,000 writes)
+go test ./server  -run '^$' -bench 'Recovery|Checkpoint$' -benchtime 20x     # recovery, checkpoint cost
+```
 
 ## 5. Demonstration application (Goal 3)
 
-*What is its status? Which features of your component will it show, and how will it show fault tolerance during your presentation? It is fine if this has not started at Sprint 1.*
+Not started. The demo is a planner, two workers and a critic answering a laptop-buying question through AgentMem. During the run we kill the coordinator, partition a worker and restart a backup, to show CAS task claims, cache invalidation, exactly-once Append and recovery. We use scripted agents.
 
 ## 6. Who did what
 
-*Summarize each partner's main contributions this sprint.*
-
 | **Partner** | **Main contributions this sprint** |
 |---|---|
+| Mahek Vora | Rejoin protocol and state transfer by snapshot; recovery test (property 10); view manager persistence and crash tests; Porcupine linearizability tests; recovery-time and cache benchmarks |
+| Jieun Kwon | Duplicate table; Append and Scan; client cache with callback invalidation, keep-alive leases and failover safety; WAL and restart recovery; periodic checkpoints and log truncation; checkpoint benchmarks; full-restart test |
 
 ## 7. Goals for the next sprint
 
-*List concrete goals that we can check in your next submission, with an owner for each. For the Sprint 2 summary, cover what you will finish before your presentation and final artifacts, and what you will cut if time runs short.*
-
 | **Goal** | **Owner** |
 |---|---|
+| Full randomized failure-injection suite | Shared |
+| Demo app | Shared |
+| Benchmark plots and final numbers | Shared |
 
 ## 8. Risks and questions for course staff
-
-*What could stop you from meeting your goals? Is there anything you would like our feedback on?*
