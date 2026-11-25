@@ -117,7 +117,7 @@ func (s *Server) InstallSnapshot(args *common.InstallSnapshotArgs, reply *common
 	// entries a coordinator has already counted.
 	if snap.Index > s.lastIndex() {
 		if s.wal != nil {
-			if err := writeSnapshotFile(s.walDir, snap); err != nil {
+			if err := writeSnapshotFileSync(s.walDir, snap, s.syncWrites); err != nil {
 				panic(fmt.Sprintf("server %s: snapshot write: %v", s.name, err))
 			}
 			if err := s.wal.reset(); err != nil {
@@ -157,7 +157,14 @@ func (s *Server) sendSnapshot(vnum uint64, b string, snap common.Snapshot) error
 
 // ---- On disk ----
 
+// writeSnapshotFile atomically replaces dir's snapshot with snap, fsyncing.
 func writeSnapshotFile(dir string, snap common.Snapshot) error {
+	return writeSnapshotFileSync(dir, snap, true)
+}
+
+// writeSnapshotFileSync is writeSnapshotFile that fsyncs only if sync is set,
+// so servers run with Options.NoSync skip it here as they do for the WAL.
+func writeSnapshotFileSync(dir string, snap common.Snapshot, sync bool) error {
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(snap); err != nil {
 		return err
@@ -171,15 +178,20 @@ func writeSnapshotFile(dir string, snap common.Snapshot) error {
 		f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+	if sync {
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return err
+		}
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, filepath.Join(dir, snapshotFile)); err != nil {
 		return err
+	}
+	if !sync {
+		return nil
 	}
 	d, err := os.Open(dir) // make the rename itself durable
 	if err != nil {

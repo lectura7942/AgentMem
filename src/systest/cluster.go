@@ -30,6 +30,8 @@ type Cluster struct {
 	Dirs map[string]string
 	// CheckpointEvery is passed to every server (0: no checkpoints).
 	CheckpointEvery uint64
+	// NoSync turns off fsync on every server (benchmarks only).
+	NoSync bool
 	// VMDir holds the view manager's saved view, so RestartVM can recover it.
 	VMDir string
 
@@ -57,6 +59,10 @@ type ClusterOptions struct {
 	// entries after this many applied entries. 0 (the default) keeps the
 	// whole log, which tests that inspect a full log rely on.
 	CheckpointEvery uint64
+	// NoSync makes every server skip fsync. Entries still reach the OS, which
+	// survives the in-process crashes tests use, but this is for benchmarks
+	// that want to see costs fsync would otherwise hide.
+	NoSync bool
 }
 
 // NewClusterWithOptions is NewCluster with custom timeouts and checkpoints.
@@ -76,6 +82,7 @@ func NewClusterWithOptions(t testing.TB, n int, seed int64, opts ClusterOptions)
 		Servers:         make(map[string]*server.Server),
 		Dirs:            make(map[string]string),
 		CheckpointEvery: opts.CheckpointEvery,
+		NoSync:          opts.NoSync,
 	}
 	c.Net.SetTimeout(50 * time.Millisecond)
 	for i := 1; i <= n; i++ {
@@ -151,7 +158,7 @@ func (c *Cluster) RestartVM() {
 // its WAL holds, and registers it on the network (replacing any earlier one).
 func (c *Cluster) newServer(name string) *server.Server {
 	c.t.Helper()
-	s, err := server.NewWithOptions(name, vmName, c.Net.Endpoint(name), c.Timing, server.Options{Dir: c.Dirs[name], CheckpointEvery: c.CheckpointEvery})
+	s, err := server.NewWithOptions(name, vmName, c.Net.Endpoint(name), c.Timing, server.Options{Dir: c.Dirs[name], CheckpointEvery: c.CheckpointEvery, NoSync: c.NoSync})
 	if err != nil {
 		c.t.Fatalf("start %s: %v", name, err)
 	}

@@ -49,7 +49,7 @@ func (s *Server) maybeCheckpointLocked() {
 // stops the process.
 func (s *Server) checkpointLocked() {
 	snap := s.snapshotLocked() // the applied state, at index s.applied
-	if err := writeSnapshotFile(s.walDir, snap); err != nil {
+	if err := writeSnapshotFileSync(s.walDir, snap, s.syncWrites); err != nil {
 		panic(fmt.Sprintf("server %s: checkpoint: %v", s.name, err))
 	}
 
