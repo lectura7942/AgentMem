@@ -64,25 +64,27 @@ Metrics:
 - Recovery time against log length, with and without checkpoints.
 - Checkpoint overhead on throughput at different checkpoint intervals
 
-Every message gets a fixed 1 ms delay each way, and every write is fsynced unless marked "fsync off". Results are on WSL2, where fsync is slow (about 7 ms), so comparisons matter more than absolute values.
+Every message gets a fixed 1 ms delay each way, and every write is fsynced unless marked "fsync off". We ran the benchmarks on two machines: WSL2, where fsync is slow (about 7 ms), and an Apple M2 Mac running macOS, where it takes about 2.9 ms. Comparisons within a column matter more than absolute values.
 
 Preliminary results:
 
-| Metric | Result |
-|---|---|
-| Read latency p50 (p99): cache hit / cache miss / StrongGet | 0.18 µs (0.43) / 2.9 ms (4.6) / 2.6 ms (4.1) |
-| Cache hit rate at 50 / 90 / 99% reads | 21 / 62 / 100% |
-| Write latency p50 (p99): 0 / 1 / 2 backups | 10.6 (13.6) / 22.6 (30.8) / 23.8 (29.7) ms |
-| Write latency p50 (p99): 0 / 16 / 64 agents caching the key | 22.9 (38.5) / 26.1 (34.1) / 29.6 (48.4) ms |
-| Throughput, 1 / 8 / 16 agents | 41 / 111 / 76 ops/s (32 and 64 agents: Puts exceed the 5 s client timeout) |
-| Failover window (kill to first write) | p50 414 ms, p99 435 ms (lower bound DeadTimeout + PromotionWait = 350 ms) |
-| Recovery at 100k entries: WAL only / checkpoint every 1k (worst case) | 167 ms / 12.6 ms |
-| One checkpoint, 1k / 100k keys: fsync on | 27 ms / 215 ms |
-| One checkpoint, 1k / 100k keys: fsync off | 1.9 ms / 136 ms |
-| Throughput change, checkpoint every 100 / 1,000 (30 / 2 checkpoints in 3,000 writes): fsync on | not significant / not significant (baseline 122 ops/s) |
-| Throughput change, checkpoint every 100 / 1,000 (30 / 2 checkpoints in 3,000 writes): fsync off | −10% / −9% (baseline 1,899 ops/s); p99 +45% / +25% |
+| Metric | WSL2 | macOS (M2) |
+|---|---|---|
+| Read latency p50 (p99): cache hit / cache miss / StrongGet | 0.18 µs (0.43) / 2.9 ms (4.6) / 2.6 ms (4.1) | 0.17 µs (0.25) / 2.3 ms (2.5) / 2.3 ms (2.5) |
+| Cache hit rate at 50 / 90 / 99% reads | 21 / 62 / 100% | 21 / 76 / 100% |
+| Write latency p50 (p99): 0 / 1 / 2 backups | 10.6 (13.6) / 22.6 (30.8) / 23.8 (29.7) ms | 5.9 (7.8) / 11.0 (12.4) / 12.0 (15.4) ms |
+| Write latency p50 (p99): 0 / 16 / 64 agents caching the key | 22.9 (38.5) / 26.1 (34.1) / 29.6 (48.4) ms | 12.7 (15.1) / 15.2 (18.3) / 16.2 (22.9) ms |
+| Throughput, 1 / 8 / 16 agents | 41 / 111 / 76 ops/s (32 and 64 agents: Puts exceed the 5 s client timeout) | 82 / 230 / 287 ops/s (32 / 64 agents: 315 / 80 ops/s; p99 at 64 agents is 2.5 s) |
+| Failover window (kill to first write) | p50 414 ms, p99 435 ms (lower bound DeadTimeout + PromotionWait = 350 ms) | p50 378 ms, p99 395 ms |
+| Recovery at 100k entries: WAL only / checkpoint every 1k (worst case) | 167 ms / 12.6 ms | 179 ms / 7.5 ms |
+| One checkpoint, 1k / 100k keys: fsync on | 27 ms / 215 ms | 18 ms / 110 ms |
+| One checkpoint, 1k / 100k keys: fsync off | 1.9 ms / 136 ms | 1.1 ms / 79 ms |
+| Throughput change, checkpoint every 100 / 1,000 (30 / 2 checkpoints in 3,000 writes): fsync on | not significant / not significant (baseline 122 ops/s) | −16.5% / not significant (baseline 267 ops/s) |
+| Throughput change, checkpoint every 100 / 1,000 (30 / 2 checkpoints in 3,000 writes): fsync off | −10% / −9% (baseline 1,899 ops/s); p99 +45% / +25% | −7.7% / −1.7% (baseline 2,350 ops/s); p99 +42% / +29% |
 
-Compared with Sprint 1, writes are about 4× slower (6.1 to 24 ms at 2 backups) because the coordinator and each backup now fsync every entry before it counts. Throughput falls the most: in Sprint 1 it reached 4,670 ops/s at 64 agents, and now it peaks near 110 ops/s, because each fsync happens while holding the server lock, so writes are serialized. The failover window grew from 271 ms because PromotionWait went from 150 to 250 ms.
+The checkpoint rows are medians of 5 runs on each machine, compared with benchstat. A change counts only if p < 0.05. On macOS, every-100 has p = 0.008 both with and without fsync, and every-1,000 has p = 0.84 with fsync and p = 0.016 without.
+
+Compared with Sprint 1 (measured on WSL2), writes are about 4× slower (6.1 to 24 ms at 2 backups) because the coordinator and each backup now fsync every entry before it counts. Throughput falls the most: in Sprint 1 it reached 4,670 ops/s at 64 agents, and now it peaks near 110 ops/s on WSL2 (315 ops/s at 32 agents on macOS, then drops to 80 at 64), because each fsync happens while holding the server lock, so writes are serialized. The failover window grew from 271 ms because PromotionWait went from 150 to 250 ms.
 
 Run from `src/`:
 ```bash
