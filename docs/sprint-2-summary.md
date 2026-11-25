@@ -79,15 +79,15 @@ Preliminary results:
 | Recovery at 100k entries: WAL only / checkpoint every 1k (worst case) | 167 ms / 12.6 ms |
 | One checkpoint, 1k / 100k keys: fsync on | 27 ms / 215 ms |
 | One checkpoint, 1k / 100k keys: fsync off | 1.9 ms / 136 ms |
-| Throughput cost, checkpoint every 100 / 1,000 (30 / 2 checkpoints in 3,000 writes): fsync on | −6% / within noise (baseline 103 ops/s) |
-| Throughput cost, checkpoint every 100 / 1,000 (30 / 2 checkpoints in 3,000 writes): fsync off | within noise / within noise (baseline 1,646 ops/s; p99 14.5 to 17.7 ms at every 100) |
+| Throughput change, checkpoint every 100 / 1,000 (30 / 2 checkpoints in 3,000 writes): fsync on | not significant / not significant (baseline 122 ops/s) |
+| Throughput change, checkpoint every 100 / 1,000 (30 / 2 checkpoints in 3,000 writes): fsync off | −10% / −9% (baseline 1,899 ops/s); p99 +45% / +25% |
 
 Compared with Sprint 1, writes are about 4× slower (6.1 to 24 ms at 2 backups) because the coordinator and each backup now fsync every entry before it counts. Throughput falls the most: in Sprint 1 it reached 4,670 ops/s at 64 agents, and now it peaks near 110 ops/s, because each fsync happens while holding the server lock, so writes are serialized. The failover window grew from 271 ms because PromotionWait went from 150 to 250 ms.
 
 Run from `src/`:
 ```bash
 go test ./systest -run '^$' -bench 'ReadLatency|CacheHitRate|InvalidationFanout|WriteLatency|Throughput|FailoverWindow' -benchtime 300x   # cluster metrics
-go test ./systest -run '^$' -bench CheckpointOverhead -benchtime 3000x      # checkpoint throughput cost (every 1,000 needs > 1,000 writes)
+go test ./systest -run '^$' -bench CheckpointOverhead -benchtime 3000x -count 5 > ckpt.txt && benchstat -col /every ckpt.txt   # checkpoint throughput cost; medians of 5 runs, p < 0.05
 go test ./server  -run '^$' -bench 'Recovery|Checkpoint$' -benchtime 20x     # recovery, checkpoint cost
 ```
 
