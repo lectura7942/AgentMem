@@ -2,6 +2,36 @@
 
 AgentMem is a fault-tolerant shared memory for groups of AI agents.
 
+## Architecture
+
+```
+                         ┌─────────────────────────┐
+                         │      View Manager        │   saves each view to disk
+                         │  (viewmgr/viewmgr.go)    │   before announcing it
+                         └─────────────────────────┘
+                            ▲ Ping (every 10 ms)          ▲ GetView
+                            │ ↳ reply: current View        │ (who is coordinator?)
+          ┌─────────────────┼────────────────────┐        │
+          │                 │                    │        │
+   ┌──────┴───────┐  Replicate (log + commit) ┌──┴────────┴──┐
+   │ Coordinator  │ ────────────────────────▶ │   Backup(s)  │
+   │  (primary)   │ ◀──────────────────────── │  / Joining   │
+   │              │   MatchIndex / LastIndex  │              │
+   │  log, kv,    │                           │  log, kv,    │
+   │  dup table,  │  FetchLog (on promotion)  │  dup table,  │
+   │  cachers     │ ────────────────────────▶ │  WAL on disk │
+   │  WAL on disk │  InstallSnapshot (far     │              │
+   └──────────────┘   behind joiners)         └──────────────┘
+      ▲      │
+      │      │ Invalidate(ns, key, version)
+      │      ▼
+   ┌────────────────┐   Put / CAS / Append / StrongGet / Scan / Get(cache=true)
+   │ Clerk (agent)  │ ──────────────────────────────────────────▶ coordinator
+   │ local cache,   │   KeepAlive (every 20 ms) renews the cache lease
+   │ lease, Seq     │
+   └────────────────┘
+```
+
 ## Summary
 
 Agents read and write key-value data through a client library (the *clerk*). The data is replicated with primary-backup replication: a coordinator (primary) orders all writes, backups keep copies, and a view manager replaces failed servers. Every server also keeps a write-ahead log on disk.
