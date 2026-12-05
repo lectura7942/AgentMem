@@ -14,6 +14,7 @@ package client
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -315,6 +316,32 @@ func (c *Clerk) CacheStats() (hits, misses uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.hits, c.misses
+}
+
+// CachedEntry is one key held in a clerk's cache (see CacheContents).
+type CachedEntry struct {
+	NS, Key string
+	Value   []byte
+	Version uint64
+}
+
+// CacheContents returns the entries a cached Get would serve right now,
+// sorted by key. Once the lease has expired nothing is served, so it returns
+// none. For tests and the demo.
+func (c *Clerk) CacheContents() []CachedEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !time.Now().Before(c.leaseUntil) {
+		return nil
+	}
+	out := make([]CachedEntry, 0, len(c.cache))
+	for k, e := range c.cache {
+		out = append(out, CachedEntry{NS: k.ns, Key: k.key, Value: append([]byte(nil), e.value...), Version: e.version})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].NS < out[j].NS || (out[i].NS == out[j].NS && out[i].Key < out[j].Key)
+	})
+	return out
 }
 
 // get reads a key at the coordinator. cache asks it to record this client
