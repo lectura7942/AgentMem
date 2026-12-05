@@ -6,93 +6,138 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
-	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"agentmem/client"
 	"agentmem/common"
 	"agentmem/server"
+	"agentmem/transport"
 )
 
-// === Demo: a multi-agent research run with failures ===
+// === Demo: a shared purchase budget, first normal, then under failures ===
 //
-// A planner, two workers and a critic answer "which laptop should I buy?"
-// through AgentMem while the coordinator crashes and later restarts:
-//
-//  1. The planner posts a budget and three tasks.
-//  2. Both workers race to claim every task with CAS (property 7).
-//  3. The workers read the budget from their caches.
-//  4. The coordinator is killed while the workers append findings; their
-//     retries cross the failover (properties 1, 8, 9, 11).
-//  5. The planner lowers the budget; the workers' cached copies are
-//     invalidated before the write is acknowledged (properties 4, 6).
-//  6. The old coordinator restarts from disk and rejoins (properties 3, 10).
-//  7. The critic checks every finding is there exactly once.
+// A planner keeps a team's purchase budget in AgentMem (namespace "budget")
+// while two workers read it. The run first shows a normal Put step by step,
+// then adds entries until the servers checkpoint, then injects each failure
+// mode AgentMem handles, once each: lost and duplicated messages, a
+// coordinator crash, a restart from disk, a backup crash mid-write, a
+// network partition, a client cut off from the coordinator, a view manager
+// crash, and every server crashing at once.
 //
 // It is a normal test with assertions. When AGENTMEM_DEMO_HTML names a file,
-// it also writes a page that replays the run (see demo/run.sh).
+// it also writes a page that replays the run, showing each server's KV,
+// snapshot and WAL files and each client's cache at every step (demo/run.sh).
 
 //go:embed demo_template.html
 var demoTemplate string
 
+const (
+	demoNS              = "budget"
+	demoCheckpointEvery = 6                     // each server checkpoints every 6 applied entries
+	demoWALShown        = 16                    // WAL entries shown per server
+	demoHop             = 10 * time.Millisecond // message delay while a Put is shown step by step
+)
+
+var demoServerNames = []string{"s1", "s2", "s3"}
+
+// The failure modes the run covers, in order, ticked as each one is shown.
+var demoFailures = []string{
+	"Lost and duplicated messages",
+	"Coordinator crashes",
+	"Crashed server restarts from disk",
+	"Backup crashes mid-write",
+	"Network partition",
+	"Client cut off from the coordinator",
+	"View manager crashes",
+	"Every server crashes at once",
+}
+
 type demoServer struct {
-	Name   string `json:"name"`
-	Role   string `json:"role"` // coordinator, backup, joining, idle, crashed
-	Ready  bool   `json:"ready"`
-	Last   uint64 `json:"last"`
-	Commit uint64 `json:"commit"`
+	Name      string    `json:"name"`
+	Role      string    `json:"role"` // coordinator, backup, joining, idle, crashed
+	Last      uint64    `json:"last"`
+	Commit    uint64    `json:"commit"`
+	KV        []demoKV  `json:"kv"`        // committed state in memory
+	SnapIndex uint64    `json:"snapIndex"` // snapshot file on disk: the index it covers (0: none)
+	SnapKV    []demoKV  `json:"snapKV"`    // and the state it holds
+	WAL       []demoWAL `json:"wal"`       // the last demoWALShown entries in the WAL file
+	WALTotal  int       `json:"walTotal"`  // entries in the WAL file
+	WALCommit uint64    `json:"walCommit"` // highest commit record in the WAL file
 }
 
-type demoWorker struct {
-	Name     string `json:"name"`
-	Hits     uint64 `json:"hits"`
-	Misses   uint64 `json:"misses"`
-	Findings int    `json:"findings"`
+type demoKV struct {
+	Key     string `json:"key"`
+	Value   string `json:"value"`
+	Version uint64 `json:"version"`
 }
 
-type demoCheck struct {
+type demoWAL struct {
+	Index uint64 `json:"index"`
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type demoClient struct {
+	Name   string   `json:"name"`
+	Hits   uint64   `json:"hits"`
+	Misses uint64   `json:"misses"`
+	Cache  []demoKV `json:"cache"` // what a cached Get would return now
+}
+
+type demoCover struct {
 	Name string `json:"name"`
-	OK   bool   `json:"ok"`
+	Done bool   `json:"done"`
 }
 
-// demoBoard is everything the page shows, copied into every event so the
-// page only has to draw the board of the event it is on.
+// demoBoard is everything the page draws, copied into every event.
 type demoBoard struct {
-	View       common.View       `json:"view"`
-	Servers    []demoServer      `json:"servers"`
-	Tasks      map[string]string `json:"tasks"`
-	Budget     string            `json:"budget"`
-	Workers    []demoWorker      `json:"workers"`
-	FailoverMs int64             `json:"failoverMs"`
-	Checks     []demoCheck       `json:"checks"`
+	View    common.View  `json:"view"`
+	Servers []demoServer `json:"servers"`
+	Clients []demoClient `json:"clients"`
+	Cover   []demoCover  `json:"cover"`
 }
 
 type demoEvent struct {
 	T     int64     `json:"t"`     // ms since the start of the run
-	Phase string    `json:"phase"` // the step of the story this belongs to
-	Kind  string    `json:"kind"`  // op, cas, cache, kill, view, restart, check, info
+	Phase string    `json:"phase"` // the step of the story
+	Kind  string    `json:"kind"`  // op, ok, step, cache, kill, restart, view, ckpt, info
 	Actor string    `json:"actor"`
 	Text  string    `json:"text"`
 	Board demoBoard `json:"board"`
 }
 
-// demoRecorder records events with a copy of the board at that moment.
+// demoSig is what the poller compares to notice a server changing.
+type demoSig struct {
+	s                      *server.Server
+	role                   string
+	last, commit, logStart uint64
+}
+
 type demoRecorder struct {
-	t       *testing.T
-	start   time.Time
-	mu      sync.Mutex
+	t     *testing.T
+	c     *Cluster
+	start time.Time
+
+	mu      sync.Mutex // guards the fields below, and serializes events
 	phase   string
-	board   demoBoard
+	detail  bool // the poller narrates every append and commit
+	covered map[string]bool
 	servers map[string]*server.Server
 	crashed map[string]bool
 	clerks  map[string]*client.Clerk
-	found   map[string]int
+	clients []string
 	events  []demoEvent
+
+	// pause is held by the poller while it looks at the cluster, and taken
+	// by the test while it replaces a server or the view manager.
+	pause sync.RWMutex
+	// Poller state, touched only by the poller goroutine.
+	sigs   map[string]demoSig
+	caches map[string]map[string]bool
+	view   uint64
 }
 
 func (r *demoRecorder) setPhase(p string) {
@@ -102,44 +147,92 @@ func (r *demoRecorder) setPhase(p string) {
 	r.t.Logf("── %s ──", p)
 }
 
-// emit records an event; change, if non-nil, updates the board first.
-func (r *demoRecorder) emit(kind, actor, text string, change func(b *demoBoard)) {
+func (r *demoRecorder) setDetail(on bool) {
+	r.mu.Lock()
+	r.detail = on
+	r.mu.Unlock()
+}
+
+func (r *demoRecorder) setCrashed(name string, crashed bool) {
+	r.mu.Lock()
+	r.crashed[name] = crashed
+	r.mu.Unlock()
+}
+
+func (r *demoRecorder) server(name string) *server.Server {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if change != nil {
-		change(&r.board)
-	}
-	b := r.board
-	b.Servers = nil
-	for _, name := range []string{"s1", "s2", "s3"} {
-		st := r.servers[name].Status()
-		role := st.Role
-		if r.crashed[name] {
-			role = "crashed"
-		}
-		b.Servers = append(b.Servers, demoServer{Name: name, Role: role, Ready: st.Ready, Last: st.LastIndex, Commit: st.CommitIndex})
-	}
-	b.Workers = nil
-	for _, name := range []string{"worker-A", "worker-B"} {
-		h, m := r.clerks[name].CacheStats()
-		b.Workers = append(b.Workers, demoWorker{Name: name, Hits: h, Misses: m, Findings: r.found[name]})
-	}
-	b.Tasks = make(map[string]string, len(r.board.Tasks))
-	for k, v := range r.board.Tasks {
-		b.Tasks[k] = v
-	}
-	b.Checks = append([]demoCheck(nil), r.board.Checks...)
-	b.View = r.board.View.Clone()
-	ev := demoEvent{T: time.Since(r.start).Milliseconds(), Phase: r.phase, Kind: kind, Actor: actor, Text: text, Board: b}
+	return r.servers[name]
+}
+
+// replace swaps in a server rebuilt from disk; the test holds r.pause.
+func (r *demoRecorder) replace(name string, s *server.Server) {
+	r.mu.Lock()
+	r.servers[name] = s
+	r.crashed[name] = false
+	r.mu.Unlock()
+}
+
+func (r *demoRecorder) cover(name string) {
+	r.mu.Lock()
+	r.covered[name] = true
+	r.mu.Unlock()
+	r.emit("info", "covered", "✓ "+name)
+}
+
+// emit records an event with a copy of the board at this moment.
+func (r *demoRecorder) emit(kind, actor, text string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ev := demoEvent{T: time.Since(r.start).Milliseconds(), Phase: r.phase, Kind: kind, Actor: actor, Text: text, Board: r.boardLocked()}
 	r.events = append(r.events, ev)
 	r.t.Logf("[%5dms] %-9s %s", ev.T, actor, text)
 }
 
-func (r *demoRecorder) check(name string, ok bool) {
-	r.emit("check", "check", name, func(b *demoBoard) { b.Checks = append(b.Checks, demoCheck{name, ok}) })
-	if !ok {
-		r.t.Errorf("demo check failed: %s", name)
+func (r *demoRecorder) boardLocked() demoBoard {
+	b := demoBoard{View: r.c.View().Clone()}
+	for _, name := range demoServerNames {
+		s := r.servers[name]
+		st := s.Status()
+		ds := demoServer{Name: name, Role: st.Role, Last: st.LastIndex, Commit: st.CommitIndex}
+		if r.crashed[name] {
+			ds.Role = "crashed"
+		}
+		in, err := s.Inspect()
+		if err != nil {
+			r.t.Errorf("inspect %s: %v", name, err)
+		}
+		ds.KV = demoKVs(in.KVs)
+		if in.Snapshot != nil {
+			ds.SnapIndex, ds.SnapKV = in.Snapshot.Index, demoKVs(in.Snapshot.KVs)
+		}
+		ds.WALTotal, ds.WALCommit = len(in.WAL), in.WALCommit
+		for _, e := range in.WAL[max(0, len(in.WAL)-demoWALShown):] {
+			ds.WAL = append(ds.WAL, demoWAL{Index: e.Index, Key: e.Key, Value: string(e.Value)})
+		}
+		b.Servers = append(b.Servers, ds)
 	}
+	for _, name := range r.clients {
+		ck := r.clerks[name]
+		h, m := ck.CacheStats()
+		dc := demoClient{Name: name, Hits: h, Misses: m}
+		for _, e := range ck.CacheContents() {
+			dc.Cache = append(dc.Cache, demoKV{Key: e.Key, Value: string(e.Value), Version: e.Version})
+		}
+		b.Clients = append(b.Clients, dc)
+	}
+	for _, f := range demoFailures {
+		b.Cover = append(b.Cover, demoCover{Name: f, Done: r.covered[f]})
+	}
+	return b
+}
+
+func demoKVs(kvs []common.SnapshotKV) []demoKV {
+	var out []demoKV
+	for _, kv := range kvs {
+		out = append(out, demoKV{Key: kv.Key, Value: string(kv.Value), Version: kv.Version})
+	}
+	return out
 }
 
 func viewText(v common.View) string {
@@ -150,288 +243,385 @@ func viewText(v common.View) string {
 	return s
 }
 
-var laptopNotes = []string{
-	"MacBook Pro M4: 18 h battery, $1,999",
-	"ThinkPad X1: great keyboard, $1,749",
-	"Dell XPS 15: RTX 4060, $1,899",
-	"Framework 16: repairable, $1,599",
-	"ASUS ROG 14: RTX 4070, $1,699",
-	"MacBook Air M3: fanless, $1,299",
+// poll watches the cluster every millisecond and narrates what changed:
+// views, promotions, checkpoints, snapshot installs, dropped log tails and
+// cache drops; with detail on, also every append and commit.
+func (r *demoRecorder) poll(stop <-chan struct{}) {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-time.After(time.Millisecond):
+		}
+		r.pause.RLock()
+		r.pollOnce()
+		r.pause.RUnlock()
+	}
+}
+
+func (r *demoRecorder) pollOnce() {
+	if v := r.c.View(); v.Num != r.view {
+		r.view = v.Num
+		r.emit("view", "view mgr", viewText(v))
+	}
+	r.mu.Lock()
+	detail := r.detail
+	servers := make(map[string]*server.Server, len(r.servers))
+	crashed := make(map[string]bool, len(r.crashed))
+	for n, s := range r.servers {
+		servers[n], crashed[n] = s, r.crashed[n]
+	}
+	r.mu.Unlock()
+
+	for _, name := range demoServerNames {
+		s := servers[name]
+		if crashed[name] {
+			delete(r.sigs, name)
+			continue
+		}
+		st := s.Status()
+		cur := demoSig{s: s, role: st.Role, last: st.LastIndex, commit: st.CommitIndex, logStart: st.LogStart}
+		old, ok := r.sigs[name]
+		r.sigs[name] = cur
+		if !ok || old.s != s {
+			continue // a server rebuilt from disk: nothing to compare with
+		}
+		r.narrate(name, old, cur, detail)
+	}
+
+	for _, name := range r.clients {
+		now := make(map[string]bool)
+		for _, e := range r.clerks[name].CacheContents() {
+			now[e.Key] = true
+		}
+		for k := range r.caches[name] {
+			if !now[k] && detail {
+				r.emit("step", name, fmt.Sprintf("got Invalidate(%s) → dropped its cached copy, and acked", k))
+			}
+		}
+		r.caches[name] = now
+	}
+}
+
+func (r *demoRecorder) narrate(name string, old, cur demoSig, detail bool) {
+	switch {
+	case cur.role == "coordinator" && old.role != "coordinator":
+		r.emit("step", name, "promoted to coordinator: collects the backups' logs (FetchLog), which fences the old coordinator, then waits 250 ms for old leases to run out before serving")
+	case old.role == "coordinator" && cur.role != "coordinator":
+		r.emit("step", name, "learned a newer view has another coordinator → steps down")
+	case cur.role == "joining" && old.role != "joining":
+		r.emit("step", name, "added as joining: it must catch up before it counts as a backup")
+	}
+	if cur.logStart > old.logStart {
+		snap := cur.logStart - 1
+		if cur.role == "joining" || old.last < snap {
+			r.emit("ckpt", name, fmt.Sprintf("was missing entries the coordinator had already checkpointed away → installed the coordinator's snapshot (covers #1–#%d)", snap))
+		} else {
+			r.emit("ckpt", name, fmt.Sprintf("checkpoint: wrote a snapshot of its KV covering #1–#%d, then rewrote its WAL to keep only entries after #%d", snap, snap))
+		}
+	}
+	if cur.last < old.last {
+		r.emit("step", name, fmt.Sprintf("dropped %s from its log and WAL: entries it can't prove committed. The coordinator sends back any that did commit.", span(cur.last+1, old.last)))
+	}
+	if !detail {
+		return
+	}
+	if cur.last > old.last && cur.last >= cur.logStart {
+		if cur.role == "coordinator" {
+			r.emit("step", name, fmt.Sprintf("appended %s to its log and WAL (fsynced) and sent it to the backups — not committed yet", span(max(old.last+1, cur.logStart), cur.last)))
+		} else {
+			r.emit("step", name, fmt.Sprintf("received %s in a Replicate, wrote it to its WAL (fsynced), acked to the coordinator", span(max(old.last+1, cur.logStart), cur.last)))
+		}
+	}
+	if cur.commit > old.commit {
+		if cur.role == "coordinator" {
+			r.emit("step", name, fmt.Sprintf("every backup has #%d → committed, applied to its KV; now invalidates cached copies before replying", cur.commit))
+		} else {
+			r.emit("step", name, fmt.Sprintf("learned commit #%d from the coordinator's next message → applied to its KV", cur.commit))
+		}
+	}
+}
+
+func span(a, b uint64) string {
+	if a == b {
+		return fmt.Sprintf("#%d", a)
+	}
+	return fmt.Sprintf("#%d–#%d", a, b)
 }
 
 func TestDemo(t *testing.T) {
-	c := NewCluster(t, 3, 2026)
-	c.WaitServing(2 * time.Second)
+	c := NewClusterWithOptions(t, 3, 2026, ClusterOptions{CheckpointEvery: demoCheckpointEvery})
+	start := c.WaitView(func(v common.View) bool { return v.Primary != "" && len(v.Backups) == 2 }, 3*time.Second)
 
 	r := &demoRecorder{
-		t: t, start: time.Now(),
+		t: t, c: c, start: time.Now(),
+		covered: make(map[string]bool),
 		servers: make(map[string]*server.Server),
 		crashed: make(map[string]bool),
 		clerks:  make(map[string]*client.Clerk),
-		found:   make(map[string]int),
-		board:   demoBoard{Tasks: make(map[string]string), View: c.View()},
+		clients: []string{"planner", "worker-A", "worker-B"},
+		sigs:    make(map[string]demoSig),
+		caches:  make(map[string]map[string]bool),
+		view:    start.Num,
 	}
 	for name, s := range c.Servers {
 		r.servers[name] = s
 	}
-	planner, critic := c.Clerk("planner"), c.Clerk("critic")
-	workers := []*client.Clerk{c.Clerk("worker-A"), c.Clerk("worker-B")}
-	for _, w := range workers {
-		r.clerks[w.ID()] = w
+	for _, name := range r.clients {
+		r.clerks[name] = c.Clerk(name)
 	}
+	planner, workerA, workerB := r.clerks["planner"], r.clerks["worker-A"], r.clerks["worker-B"]
 
-	// Record every view the view manager announces.
-	stopWatch := make(chan struct{})
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		last := c.View().Num
-		for {
-			select {
-			case <-stopWatch:
-				return
-			case <-time.After(time.Millisecond):
-			}
-			if v := c.View(); v.Num != last {
-				last = v.Num
-				r.emit("view", "view mgr", viewText(v), func(b *demoBoard) { b.View = v })
-			}
-		}
-	}()
-	defer func() { close(stopWatch); <-watchDone }()
+	stopPoll := make(chan struct{})
+	pollDone := make(chan struct{})
+	go func() { defer close(pollDone); r.poll(stopPoll) }()
+	defer func() { close(stopPoll); <-pollDone }()
 
-	// 1. Setup.
-	r.setPhase("1. The planner posts the budget and the tasks")
-	r.emit("info", "cluster", "3 servers up — "+viewText(c.View()), nil)
-	if _, err := planner.Put("notes", "budget", []byte("$2000")); err != nil {
-		t.Fatalf("Put budget: %v", err)
-	}
-	r.emit("op", "planner", `Put notes/budget = "$2000"`, func(b *demoBoard) { b.Budget = "$2000" })
-	tasks := []string{"t1", "t2", "t3"}
-	taskText := map[string]string{"t1": "compare GPUs", "t2": "compare battery life", "t3": "check prices"}
-	for _, task := range tasks {
-		if _, err := planner.Put("tasks", task, []byte("open")); err != nil {
-			t.Fatalf("Put %s: %v", task, err)
-		}
-		r.emit("op", "planner", fmt.Sprintf("Put tasks/%s = open  (%s)", task, taskText[task]),
-			func(b *demoBoard) { b.Tasks[task] = "open" })
-	}
-
-	// 2. CAS race: both workers try to claim every task from version 1.
-	r.setPhase("2. Both workers race to claim each task with CAS")
-	for _, task := range tasks {
-		var wg sync.WaitGroup
-		won := make([]bool, len(workers))
-		for i, w := range workers {
-			wg.Add(1)
-			go func(i int, w *client.Clerk) {
-				defer wg.Done()
-				ok, _, err := w.CAS("tasks", task, 1, []byte("claimed by "+w.ID()))
-				if err != nil {
-					t.Errorf("%s CAS %s: %v", w.ID(), task, err)
-				}
-				won[i] = ok
-			}(i, w)
-		}
-		wg.Wait()
-		winners := 0
-		for i, w := range workers {
-			if won[i] {
-				winners++
-				r.emit("cas", w.ID(), fmt.Sprintf("CAS tasks/%s (expect v1) → WON the claim", task),
-					func(b *demoBoard) { b.Tasks[task] = w.ID() })
-			} else {
-				r.emit("cas", w.ID(), fmt.Sprintf("CAS tasks/%s (expect v1) → lost: already claimed", task), nil)
-			}
-		}
-		r.check(fmt.Sprintf("exactly one worker claimed %s", task), winners == 1)
-	}
-
-	// 3. Cached reads.
-	r.setPhase("3. Workers read the budget from their local caches")
-	for _, w := range workers {
-		for i := 0; i < 200; i++ {
-			if v, _, err := w.Get("notes", "budget"); err != nil || string(v) != "$2000" {
-				t.Fatalf("%s Get budget: %q, %v", w.ID(), v, err)
-			}
-		}
-		h, m := w.CacheStats()
-		r.emit("cache", w.ID(), fmt.Sprintf("read notes/budget 200× → %d from local cache, %d from the coordinator", h, m), nil)
-	}
-
-	// 4. Kill the coordinator while the workers append findings.
-	r.setPhase("4. The coordinator crashes while workers write findings")
-	var stop atomic.Bool
-	acked := make(map[string][]string)
+	// acked holds the last acknowledged value and version of every key.
+	acked := make(map[string]string)
+	versions := make(map[string]uint64)
 	var ackMu sync.Mutex
-	var killAt atomic.Int64 // ns since start; 0 until the kill
-	// worker-A signals just before its 4th Append, and the crash follows, so
-	// that Append is in flight when the coordinator dies.
-	inFlight := make(chan struct{})
-	var wg sync.WaitGroup
-	for _, w := range workers {
-		wg.Add(1)
-		go func(w *client.Clerk) {
-			defer wg.Done()
-			for i := 0; !stop.Load(); i++ {
-				item := fmt.Sprintf("%s #%d: %s", strings.TrimPrefix(w.ID(), "worker-"), i+1, laptopNotes[i%len(laptopNotes)])
-				if w.ID() == "worker-A" && i == 3 {
-					close(inFlight)
-				}
-				started := time.Since(r.start).Nanoseconds()
-				idx, err := w.Append("findings", w.ID(), []byte(item))
-				if err != nil {
-					t.Errorf("%s Append: %v", w.ID(), err)
-					return
-				}
-				ackMu.Lock()
-				acked[w.ID()] = append(acked[w.ID()], item)
-				ackMu.Unlock()
-				done := time.Since(r.start).Nanoseconds()
-				text := fmt.Sprintf("Append findings → item %d  “%s”", idx, item)
-				k := killAt.Load()
-				// An Append that was sent before the crash and answered more
-				// than DeadTimeout later waited out the failover: the old
-				// coordinator cannot have answered it.
-				crossed := k != 0 && started < k && done-k > int64(100*time.Millisecond)
-				if crossed {
-					text += "  ⟲ was in flight at the crash; retried across failover, applied once"
-				}
-				r.emit("op", w.ID(), text, func(b *demoBoard) {
-					r.found[w.ID()]++
-					// The window ends at the first write the new coordinator
-					// acknowledged: one started after the crash, or one that
-					// crossed it.
-					if k != 0 && (started > k || crossed) && b.FailoverMs == 0 {
-						b.FailoverMs = (done - k) / 1e6
-					}
-				})
-				time.Sleep(40 * time.Millisecond)
-			}
-		}(w)
-	}
-	<-inFlight
-	time.Sleep(2 * time.Millisecond) // the Append's request is on its way
-	before := c.View()
-	old := before.Primary
-	c.Kill(old)
-	killAt.Store(time.Since(r.start).Nanoseconds())
-	r.emit("kill", "nemesis", fmt.Sprintf("CRASH coordinator %s (kill: its disk survives)", old),
-		func(b *demoBoard) { r.crashed[old] = true })
-	nv := c.WaitView(func(v common.View) bool { return v.Num > before.Num && v.Primary != old }, 3*time.Second)
-	// Keep appending until writes have resumed for a while.
-	for deadline := time.Now().Add(3 * time.Second); ; {
-		r.mu.Lock()
-		f := r.board.FailoverMs
-		r.mu.Unlock()
-		if f != 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			stop.Store(true)
-			wg.Wait()
-			t.Fatalf("property 11: no write succeeded within 3 s of the crash")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	r.mu.Lock()
-	failover := r.board.FailoverMs
-	r.mu.Unlock()
-	r.emit("info", "cluster", fmt.Sprintf("writes resumed %d ms after the crash on new coordinator %s (bound: DeadTimeout + PromotionWait = 350 ms + one round)", failover, nv.Primary), nil)
-	time.Sleep(200 * time.Millisecond)
-	stop.Store(true)
-	wg.Wait()
-
-	// 5. Invalidation: workers cache the budget again in the new view, then
-	// the planner changes it.
-	r.setPhase("5. The planner lowers the budget; cached copies are invalidated")
-	for _, w := range workers {
-		_, m0 := w.CacheStats()
-		v, _, err := w.Get("notes", "budget")
+	put := func(key, value string) uint64 {
+		ver, err := planner.Put(demoNS, key, []byte(value))
 		if err != nil {
-			t.Fatalf("%s Get budget: %v", w.ID(), err)
+			t.Errorf("Put %s: %v", key, err)
+			return 0
 		}
-		_, m1 := w.CacheStats()
-		src := "cache hit"
-		if m1 > m0 {
-			src = "cache miss: the pre-crash copy is not trusted in the new view, fetched again"
+		ackMu.Lock()
+		defer ackMu.Unlock()
+		if want := versions[key] + 1; ver != want {
+			t.Errorf("Put %s returned version %d, want %d (applied more or less than once)", key, ver, want)
 		}
-		r.emit("cache", w.ID(), fmt.Sprintf("Get notes/budget = %s  (%s)", v, src), nil)
-		for i := 0; i < 50; i++ {
-			w.Get("notes", "budget")
+		acked[key], versions[key] = value, ver
+		return ver
+	}
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(3 * time.Second); !cond(); time.Sleep(2 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
 		}
 	}
-	if _, err := planner.Put("notes", "budget", []byte("$1500")); err != nil {
-		t.Fatalf("Put new budget: %v", err)
-	}
-	r.emit("op", "planner", `Put notes/budget = "$1500" — acknowledged only after both workers' cached copies were invalidated`,
-		func(b *demoBoard) { b.Budget = "$1500" })
-	allFresh := true
-	for _, w := range workers {
-		_, m0 := w.CacheStats()
-		v, _, err := w.Get("notes", "budget")
-		_, m1 := w.CacheStats()
-		if err != nil || string(v) != "$1500" {
-			allFresh = false
-		}
-		how := "cache hit"
-		if m1 > m0 {
-			how = "cache miss: its copy was invalidated"
-		}
-		r.emit("cache", w.ID(), fmt.Sprintf("Get notes/budget = %s  (%s)", v, how), nil)
-	}
-	r.check("no worker read the old budget after the new one was acknowledged", allFresh)
 
-	// 6. The old coordinator restarts from its disk and rejoins.
-	r.setPhase("6. The crashed server restarts from disk and rejoins")
-	s := c.Restart(old)
-	r.emit("restart", "nemesis", fmt.Sprintf("RESTART %s: recovers its log from its WAL, then rejoins as joining", old), func(b *demoBoard) {
-		r.servers[old] = s
-		delete(r.crashed, old)
-	})
-	rv := c.WaitRejoined(old, 5*time.Second)
-	r.emit("info", "cluster", fmt.Sprintf("%s caught up and is a backup again — %s", old, viewText(rv)), func(b *demoBoard) { b.View = rv })
+	// ── 1. A normal Put ──
+	r.setPhase("1. A normal Put, step by step")
+	r.emit("info", "cluster", "3 servers, all empty. "+viewText(start)+". Messages are slowed to 10 ms here so each step is visible.")
+	c.Net.SetFaults(transport.Faults{MinDelay: demoHop, MaxDelay: demoHop})
+	r.setDetail(true)
+	r.emit("op", "planner", `Put laptop = "$2000" → sent to the coordinator`)
+	ver := put("laptop", "$2000")
+	r.emit("ok", "planner", fmt.Sprintf("got OK (version %d): only now does every backup hold the entry on disk", ver))
+	time.Sleep(5 * demoHop) // the backups apply on the next heartbeat
+	r.emit("info", "cluster", "The backups apply #1 just after the reply, from the next heartbeat. That is safe: only the coordinator answers clients.")
 
-	// 7. The critic checks the findings, the planner writes the answer.
-	r.setPhase("7. The critic checks every finding; the planner answers")
-	kvs, err := critic.Scan("findings", "")
+	// ── 2. A Put while the value is cached ──
+	r.setPhase("2. A Put while another agent has the value cached")
+	if v, _, err := workerA.Get(demoNS, "laptop"); err != nil || string(v) != "$2000" {
+		t.Fatalf("worker-A Get laptop: %q, %v", v, err)
+	}
+	r.emit("cache", "worker-A", "Get laptop → cache miss: fetched $2000 from the coordinator, which records worker-A as caching it")
+	for i := 0; i < 100; i++ {
+		workerA.Get(demoNS, "laptop")
+	}
+	h, _ := workerA.CacheStats()
+	r.emit("cache", "worker-A", fmt.Sprintf("read laptop 100 more times → %d served from its local cache, no network", h))
+	r.emit("op", "planner", `Put laptop = "$1800"`)
+	ver = put("laptop", "$1800")
+	r.emit("ok", "planner", fmt.Sprintf("got OK (version %d) only after worker-A dropped its cached $2000", ver))
+	time.Sleep(5 * demoHop)
+	r.setDetail(false)
+	c.Net.SetFaults(transport.Faults{})
+	if v, _, err := workerA.Get(demoNS, "laptop"); err != nil || string(v) != "$1800" {
+		t.Errorf("worker-A read %q after the new value was acknowledged: %v", v, err)
+	}
+	r.emit("cache", "worker-A", "Get laptop → $1800 (cache miss: its old copy was invalidated, so it can't read $2000 again)")
+
+	// ── 3. More entries: checkpoints ──
+	r.setPhase("3. The planner adds entries; each server checkpoints every 6")
+	for _, kv := range [][2]string{{"monitor", "$350"}, {"dock", "$180"}, {"keyboard", "$120"}, {"headset", "$90"}, {"travel", "$600"}} {
+		put(kv[0], kv[1])
+		r.emit("op", "planner", fmt.Sprintf("Put %s = %q → OK", kv[0], kv[1]))
+	}
+	time.Sleep(30 * time.Millisecond) // backups apply, and checkpoint, on the next heartbeat
+	r.emit("info", "cluster", "A checkpoint keeps the WAL short, so restart time doesn't grow with every write ever made.")
+
+	// ── Failure: lost and duplicated messages ──
+	r.setPhase("Failure 1: the network drops and duplicates messages")
+	c.Net.SetFaults(transport.Faults{DropRequest: 0.2, DropReply: 0.3, Duplicate: 0.3})
+	r.emit("kill", "nemesis", "the network now loses 20% of requests and 30% of replies, and delivers 30% of messages twice")
+	for _, v := range []string{"$650", "$700", "$750", "$800"} {
+		ver := put("travel", v)
+		r.emit("op", "planner", fmt.Sprintf("Put travel = %q → version %d", v, ver))
+	}
+	c.Net.SetFaults(transport.Faults{})
+	r.emit("info", "cluster", "Each version went up by exactly one: a retry reuses its Seq, and the duplicate table answers it with the original reply instead of applying it again.")
+	r.cover(demoFailures[0])
+
+	// ── Failure: the coordinator crashes mid-write ──
+	r.setPhase("Failure 2: the coordinator crashes in the middle of a Put")
+	old := c.View().Primary
+	c.Net.SetFaults(transport.Faults{MinDelay: 10 * time.Millisecond, MaxDelay: 10 * time.Millisecond})
+	r.emit("op", "planner", fmt.Sprintf(`Put headset = "$110" → sent to %s`, old))
+	done := make(chan time.Duration, 1)
+	go func() {
+		t0 := time.Now()
+		put("headset", "$110")
+		done <- time.Since(t0)
+	}()
+	time.Sleep(15 * time.Millisecond) // the Put has reached the coordinator
+	c.Kill(old)
+	r.setCrashed(old, true)
+	r.emit("kill", "nemesis", fmt.Sprintf("CRASH coordinator %s while that Put is in flight (its disk survives)", old))
+	d := <-done
+	c.Net.SetFaults(transport.Faults{})
+	r.emit("ok", "planner", fmt.Sprintf("got OK (version %d) after %d ms: its retries, with the same Seq, reached the new coordinator %s; applied exactly once", versions["headset"], d.Milliseconds(), c.View().Primary))
+	r.cover(demoFailures[1])
+
+	// ── Failure: the crashed server restarts ──
+	r.setPhase("Failure 3: the crashed server restarts from its disk")
+	r.pause.Lock()
+	s := c.Recover(old)
+	r.replace(old, s)
+	r.pause.Unlock()
+	in, err := s.Inspect()
 	if err != nil {
-		t.Fatalf("Scan findings: %v", err)
+		t.Fatal(err)
 	}
-	got := make(map[string][]string)
-	total := 0
-	for _, kv := range kvs {
-		for _, it := range kv.Items {
-			got[kv.Key] = append(got[kv.Key], string(it))
-			total++
-		}
-	}
-	r.emit("op", "critic", fmt.Sprintf("Scan findings → %d items across %d lists", total, len(kvs)), nil)
-	ackMu.Lock()
-	names := make([]string, 0, len(acked))
-	for n := range acked {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	exact := true
-	for _, n := range names {
-		if !reflect.DeepEqual(got[n], acked[n]) {
-			exact = false
-			t.Logf("%s: stored %v, acknowledged %v", n, got[n], acked[n])
-		}
-	}
-	ackMu.Unlock()
-	r.check("every acknowledged finding is stored exactly once, in order (none lost, none duplicated)", exact)
+	st := s.Status()
+	r.emit("restart", "nemesis", fmt.Sprintf("RESTART %s: loads its snapshot (#1–#%d), replays its WAL (%d entries) → log up to #%d, committed up to #%d. Nothing in memory survived.", old, in.WALBase, len(in.WAL), st.LastIndex, st.CommitIndex))
+	c.Resume(old)
+	c.WaitRejoined(old, 5*time.Second)
+	r.emit("info", "cluster", fmt.Sprintf("%s caught up and is a backup again", old))
+	r.cover(demoFailures[2])
 
-	if _, err := planner.Put("final", "answer", []byte("MacBook Air M3 — fits the $1500 budget")); err != nil {
-		t.Fatalf("Put answer: %v", err)
-	}
-	r.emit("op", "planner", `Put final/answer = "MacBook Air M3 — fits the $1500 budget"`, nil)
+	// ── Failure: a backup crashes mid-write ──
+	r.setPhase("Failure 4: a backup crashes, then a Put arrives")
+	v := c.View()
+	b := v.Backups[len(v.Backups)-1]
+	c.Kill(b)
+	r.setCrashed(b, true)
+	r.emit("kill", "nemesis", fmt.Sprintf("CRASH backup %s", b))
+	r.emit("op", "planner", `Put keyboard = "$140"`)
+	t0 := time.Now()
+	put("keyboard", "$140")
+	r.emit("ok", "planner", fmt.Sprintf("got OK after %d ms: the commit waited for %s until the view manager dropped it (no ping for 100 ms), then committed with the backups left", time.Since(t0).Milliseconds(), b))
+	r.pause.Lock()
+	s = c.Recover(b)
+	r.replace(b, s)
+	r.pause.Unlock()
+	c.Resume(b)
+	r.emit("restart", "nemesis", fmt.Sprintf("RESTART %s from its disk; it rejoins the same way", b))
+	c.WaitRejoined(b, 5*time.Second)
+	r.cover(demoFailures[3])
 
-	idx := c.CheckSameState(rv.Members(), 3*time.Second) // fails the test on a mismatch
-	r.check(fmt.Sprintf("all 3 servers hold identical state (same hash at log index %d)", idx), true)
-	c.CheckAppliedPrefix() // fails the test on a mismatch
-	r.check("every server applied the same log in the same order", true)
+	// ── Failure: a network partition cuts off the coordinator ──
+	r.setPhase("Failure 5: a partition cuts off the coordinator with one agent")
+	p := c.View().Primary
+	if _, _, err := workerB.StrongGet(demoNS, "dock"); err != nil { // worker-B learns the coordinator
+		t.Fatalf("worker-B StrongGet: %v", err)
+	}
+	workerB.Timeout = 600 * time.Millisecond
+	c.Net.Partition([]string{p, "worker-B"})
+	r.emit("kill", "nemesis", fmt.Sprintf("PARTITION: %s and worker-B can reach only each other", p))
+	errB := make(chan error, 1)
+	go func() {
+		_, err := workerB.Put(demoNS, "dock", []byte("$999"))
+		errB <- err
+	}()
+	r.emit("op", "worker-B", fmt.Sprintf(`Put dock = "$999" → sent to %s`, p))
+	waitFor("the cut-off coordinator to log worker-B's Put", func() bool {
+		st := r.server(p).Status()
+		return st.LastIndex > st.CommitIndex
+	})
+	st = r.server(p).Status()
+	r.emit("step", p, fmt.Sprintf("logged worker-B's Put as #%d, but no backup can receive it → it can never commit", st.LastIndex))
+	nv := c.WaitView(func(v common.View) bool { return v.Primary != p }, 3*time.Second)
+	r.emit("op", "planner", `Put dock = "$200" (on the majority side)`)
+	put("dock", "$200")
+	r.emit("ok", "planner", fmt.Sprintf("got OK from the new coordinator %s", nv.Primary))
+	if err := <-errB; err == nil {
+		t.Errorf("worker-B's Put through the cut-off coordinator succeeded")
+	}
+	r.emit("ok", "worker-B", fmt.Sprintf(`Put dock = "$999" failed: %s could never commit it, so it was never acknowledged (no split brain)`, p))
+	c.Net.Heal()
+	r.emit("restart", "nemesis", "HEAL the partition")
+	c.WaitRejoined(p, 5*time.Second)
+	r.emit("info", "cluster", fmt.Sprintf("%s is a backup again; the $999 it logged is gone everywhere", p))
+	r.cover(demoFailures[4])
+
+	// ── Failure: a client is cut off from the coordinator ──
+	r.setPhase("Failure 6: worker-A is cut off while it caches a value")
+	if v, _, err := workerA.Get(demoNS, "laptop"); err != nil || string(v) != "$1800" {
+		t.Fatalf("worker-A Get laptop: %q, %v", v, err)
+	}
+	waitFor("worker-A to cache laptop", func() bool { return len(workerA.CacheContents()) > 0 })
+	r.emit("cache", "worker-A", "Get laptop → $1800, now cached")
+	p = c.View().Primary
+	c.Net.Cut("worker-A", p)
+	r.emit("kill", "nemesis", fmt.Sprintf("CUT the link between worker-A and coordinator %s", p))
+	r.emit("op", "planner", `Put laptop = "$1700"`)
+	t0 = time.Now()
+	put("laptop", "$1700")
+	r.emit("ok", "planner", fmt.Sprintf("got OK after %d ms: worker-A never answered the invalidation, so after 100 ms the coordinator marked it disconnected and acknowledged anyway", time.Since(t0).Milliseconds()))
+	waitFor("worker-A's cache lease to run out", func() bool { return len(workerA.CacheContents()) == 0 })
+	r.emit("info", "worker-A", "its cache lease couldn't be renewed, so it stopped serving $1800 within 100 ms (bounded staleness)")
+	c.Net.Heal()
+	r.emit("restart", "nemesis", "HEAL the link")
+	if v, _, err := workerA.Get(demoNS, "laptop"); err != nil || string(v) != "$1700" {
+		t.Errorf("worker-A read %q after the link healed: %v", v, err)
+	}
+	r.emit("cache", "worker-A", "Get laptop → $1700 (its bumped epoch told it to clear its whole cache)")
+	r.cover(demoFailures[5])
+
+	// ── Failure: the view manager crashes ──
+	r.setPhase("Failure 7: the view manager crashes")
+	r.pause.Lock()
+	c.KillVM()
+	r.pause.Unlock()
+	r.emit("kill", "nemesis", "CRASH the view manager")
+	put("monitor", "$400")
+	r.emit("ok", "planner", `Put monitor = "$400" → OK: reads and writes don't need the view manager, only failover does`)
+	r.pause.Lock()
+	c.RestartVM()
+	r.pause.Unlock()
+	r.emit("restart", "nemesis", fmt.Sprintf("RESTART the view manager from its saved view %d (a view number is never reused)", c.View().Num))
+	r.cover(demoFailures[6])
+
+	// ── Failure: every server crashes at once ──
+	r.setPhase("Failure 8: every server crashes at once")
+	for _, name := range demoServerNames {
+		c.Kill(name)
+		r.setCrashed(name, true)
+	}
+	r.emit("kill", "nemesis", "CRASH all three servers at the same time")
+	time.Sleep(150 * time.Millisecond)
+	r.pause.Lock()
+	c.RecoverAll()
+	for _, name := range demoServerNames {
+		r.replace(name, c.Servers[name])
+	}
+	r.pause.Unlock()
+	r.emit("restart", "nemesis", "RESTART all three, each from its own snapshot and WAL")
+	for _, name := range demoServerNames {
+		c.Resume(name)
+	}
+	var got []string
+	for _, key := range []string{"laptop", "monitor", "dock", "keyboard", "headset", "travel"} {
+		v, _, err := planner.StrongGet(demoNS, key)
+		if err != nil || string(v) != acked[key] {
+			t.Errorf("after the full restart %s = %q (%v), want %q", key, v, err, acked[key])
+		}
+		got = append(got, fmt.Sprintf("%s=%s", key, v))
+	}
+	r.emit("ok", "planner", "every acknowledged write survived: "+strings.Join(got, ", "))
+	r.cover(demoFailures[7])
+
+	r.setPhase("Done")
+	members := c.WaitView(func(v common.View) bool { return len(v.Backups) == 2 }, 5*time.Second).Members()
+	idx := c.CheckSameState(members, 3*time.Second) // fails the test on a mismatch
+	c.CheckAppliedPrefix()
+	r.emit("info", "cluster", fmt.Sprintf("all 3 servers hold identical state (same hash at #%d) and applied the same log in the same order", idx))
 
 	if out := os.Getenv("AGENTMEM_DEMO_HTML"); out != "" && !t.Failed() {
 		r.mu.Lock()
