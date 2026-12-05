@@ -85,7 +85,7 @@
   .ev.ckpt .x { color: #b7adff; } .ev.kill.cur { background: rgba(255,92,92,.25); }
   .ev.sep { color: var(--faint); font-size: 11px; letter-spacing: .8px; text-transform: uppercase; padding-top: 10px; display: block; }
 
-  .cover { margin-top: 14px; display: grid; grid-template-columns: repeat(8, 1fr); gap: 8px; }
+  .cover { margin-top: 14px; display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
   .cv { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; font-size: 12px; color: var(--faint);
         display: flex; gap: 7px; align-items: flex-start; transition: all .35s; }
   .cv .m { font-weight: 800; }
@@ -146,11 +146,12 @@
     <button id="prev" title="Previous step (←)">◀</button>
     <button id="play" class="primary">▶ Play</button>
     <button id="next" title="Next step (→)">▶</button>
+    <button id="skip" title="Skip to the start of the next section (N)">⏭ Next section</button>
     <div class="progress" id="progress"><i id="bar"></i></div>
     <select id="speed" title="Replay speed">
       <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option>
     </select>
-    <span class="hint">Space play/pause · ← → step</span>
+    <span class="hint">Space play/pause · ← → step · N next section</span>
   </div>
 </div>
 
@@ -161,6 +162,8 @@ const ICON = { op: "✎", ok: "✓", step: "↳", cache: "⚡", kill: "✖", vie
 const PAUSE = { op: 1100, ok: 1500, step: 1500, cache: 1300, kill: 2400, view: 1600, restart: 1900, ckpt: 1900, info: 1800 };
 
 const $ = id => document.getElementById(id);
+// Runs that never checkpoint don't show the snapshot section at all.
+const HAS_SNAP = EVENTS.some(e => e.board.servers.some(s => s.snapIndex));
 let cur = -1, playing = false, timer = null;
 
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
@@ -204,7 +207,7 @@ function renderBoard(ev, prev) {
       <div><span class="name">${s.name}</span><span class="role">${s.role}</span></div>
       <div class="meta">log up to #${s.last} · committed #${s.commit}</div>
       <div class="sec"><span class="mem">KV · memory</span></div>${kv}
-      <div class="sec"><span class="disk">Snapshot · disk</span><span class="n">${s.snapIndex ? "covers #1–#" + s.snapIndex : ""}</span></div>${snap}
+      ${HAS_SNAP ? `<div class="sec"><span class="disk">Snapshot · disk</span><span class="n">${s.snapIndex ? "covers #1–#" + s.snapIndex : ""}</span></div>${snap}` : ""}
       <div class="sec"><span class="disk">WAL · disk${crashed ? " · survives" : ""}</span><span class="n">${s.walTotal} entr${s.walTotal === 1 ? "y" : "ies"}${s.snapIndex ? " after #" + s.snapIndex : ""}${hidden > 0 ? " · last " + s.wal.length + " shown" : ""}</span></div>
       <div class="wal">${walChips(s, ps)}</div></div>`;
   }).join("");
@@ -290,6 +293,18 @@ $("play").onclick = () => setPlaying(!playing);
 $("next").onclick = () => { setPlaying(false); show(cur + 1); };
 $("prev").onclick = () => { setPlaying(false); show(cur - 1); };
 $("restart").onclick = () => { setPlaying(false); show(-1); };
+// Jump to the first step of the next section (the next marker on the bar),
+// keeping play/pause as it was.
+$("skip").onclick = () => {
+  const phase = cur >= 0 ? EVENTS[cur].phase : null;
+  let i = cur + 1;
+  while (i < EVENTS.length && phase !== null && EVENTS[i].phase === phase) i++;
+  if (i >= EVENTS.length) i = EVENTS.length - 1;
+  const was = playing;
+  setPlaying(false);
+  show(i);
+  if (was && cur < EVENTS.length - 1) { playing = true; $("play").textContent = "⏸ Pause"; timer = setTimeout(tick, delayFor(cur)); }
+};
 $("progress").onclick = e => {
   const r = e.currentTarget.getBoundingClientRect();
   setPlaying(false); show(Math.round((e.clientX - r.left) / r.width * EVENTS.length) - 1);
@@ -298,6 +313,7 @@ document.addEventListener("keydown", e => {
   if (e.key === " ") { e.preventDefault(); setPlaying(!playing); }
   if (e.key === "ArrowRight") $("next").click();
   if (e.key === "ArrowLeft") $("prev").click();
+  if (e.key === "n" || e.key === "N") $("skip").click();
 });
 
 $("steps").textContent = EVENTS.length;

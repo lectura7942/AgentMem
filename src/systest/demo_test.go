@@ -20,12 +20,18 @@ import (
 // === Demo: a shared purchase budget, first normal, then under failures ===
 //
 // A planner keeps a team's purchase budget in AgentMem (namespace "budget")
-// while two workers read it. The run first shows a normal Put step by step,
-// then adds entries until the servers checkpoint, then injects each failure
-// mode AgentMem handles, once each: lost and duplicated messages, a
-// coordinator crash, a restart from disk, a backup crash mid-write, a
-// network partition, a client cut off from the coordinator, a view manager
-// crash, and every server crashing at once.
+// while two workers read it.
+//
+// TestDemo is the short demo (2-3 minutes): a normal Put step by step (the
+// commit rule), a Put while a worker caches the value (invalidation before
+// the ack), a coordinator crash mid-Put, and that server restarting from
+// disk and rejoining.
+//
+// TestDemoStudy is the long version for studying. It adds entries until the
+// servers checkpoint, then injects every failure mode AgentMem handles, once
+// each: lost and duplicated messages, a coordinator crash, a restart from
+// disk, a backup crash mid-write, a network partition, a client cut off from
+// the coordinator, a view manager crash, and every server crashing at once.
 //
 // It is a normal test with assertions. When AGENTMEM_DEMO_HTML names a file,
 // it also writes a page that replays the run, showing each server's KV,
@@ -43,8 +49,10 @@ const (
 
 var demoServerNames = []string{"s1", "s2", "s3"}
 
-// The failure modes the run covers, in order, ticked as each one is shown.
-var demoFailures = []string{
+// The failure modes each run covers, in order, ticked as each one is shown.
+var demoShortFailures = []string{"Coordinator crashes", "Crashed server restarts from disk"}
+
+var demoAllFailures = []string{
 	"Lost and duplicated messages",
 	"Coordinator crashes",
 	"Crashed server restarts from disk",
@@ -131,6 +139,8 @@ type demoRecorder struct {
 	clients []string
 	events  []demoEvent
 
+	failures []string // the failure modes this run covers
+
 	// pause is held by the poller while it looks at the cluster, and taken
 	// by the test while it replaces a server or the view manager.
 	pause sync.RWMutex
@@ -145,6 +155,11 @@ func (r *demoRecorder) setPhase(p string) {
 	r.phase = p
 	r.mu.Unlock()
 	r.t.Logf("── %s ──", p)
+}
+
+// startFailure starts the next failure phase.
+func (r *demoRecorder) startFailure(title string) {
+	r.setPhase("Failure: " + title)
 }
 
 func (r *demoRecorder) setDetail(on bool) {
@@ -221,7 +236,7 @@ func (r *demoRecorder) boardLocked() demoBoard {
 		}
 		b.Clients = append(b.Clients, dc)
 	}
-	for _, f := range demoFailures {
+	for _, f := range r.failures {
 		b.Cover = append(b.Cover, demoCover{Name: f, Done: r.covered[f]})
 	}
 	return b
@@ -342,6 +357,13 @@ func (r *demoRecorder) narrate(name string, old, cur demoSig, detail bool) {
 	}
 }
 
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
 func span(a, b uint64) string {
 	if a == b {
 		return fmt.Sprintf("#%d", a)
@@ -349,7 +371,13 @@ func span(a, b uint64) string {
 	return fmt.Sprintf("#%d–#%d", a, b)
 }
 
-func TestDemo(t *testing.T) {
+// TestDemo is the short demo; demo/run.sh replays it.
+func TestDemo(t *testing.T) { runDemo(t, false) }
+
+// TestDemoStudy is the long demo with every failure mode; demo/run.sh study.
+func TestDemoStudy(t *testing.T) { runDemo(t, true) }
+
+func runDemo(t *testing.T, full bool) {
 	c := NewClusterWithOptions(t, 3, 2026, ClusterOptions{CheckpointEvery: demoCheckpointEvery})
 	start := c.WaitView(func(v common.View) bool { return v.Primary != "" && len(v.Backups) == 2 }, 3*time.Second)
 
@@ -363,6 +391,10 @@ func TestDemo(t *testing.T) {
 		sigs:    make(map[string]demoSig),
 		caches:  make(map[string]map[string]bool),
 		view:    start.Num,
+	}
+	r.failures = demoShortFailures
+	if full {
+		r.failures = demoAllFailures
 	}
 	for name, s := range c.Servers {
 		r.servers[name] = s
@@ -405,7 +437,7 @@ func TestDemo(t *testing.T) {
 	}
 
 	// ── 1. A normal Put ──
-	r.setPhase("1. A normal Put, step by step")
+	r.setPhase("Commit")
 	r.emit("info", "cluster", "3 servers, all empty. "+viewText(start)+". Messages are slowed to 10 ms here so each step is visible.")
 	c.Net.SetFaults(transport.Faults{MinDelay: demoHop, MaxDelay: demoHop})
 	r.setDetail(true)
@@ -416,7 +448,7 @@ func TestDemo(t *testing.T) {
 	r.emit("info", "cluster", "The backups apply #1 just after the reply, from the next heartbeat. That is safe: only the coordinator answers clients.")
 
 	// ── 2. A Put while the value is cached ──
-	r.setPhase("2. A Put while another agent has the value cached")
+	r.setPhase("Invalidation")
 	if v, _, err := workerA.Get(demoNS, "laptop"); err != nil || string(v) != "$2000" {
 		t.Fatalf("worker-A Get laptop: %q, %v", v, err)
 	}
@@ -438,7 +470,7 @@ func TestDemo(t *testing.T) {
 	r.emit("cache", "worker-A", "Get laptop → $1800 (cache miss: its old copy was invalidated, so it can't read $2000 again)")
 
 	// ── 3. More entries: checkpoints ──
-	r.setPhase("3. The planner adds entries; each server checkpoints every 6")
+	r.setPhase("Checkpoint")
 	for _, kv := range [][2]string{{"monitor", "$350"}, {"dock", "$180"}, {"keyboard", "$120"}, {"headset", "$90"}, {"travel", "$600"}} {
 		put(kv[0], kv[1])
 		r.emit("op", "planner", fmt.Sprintf("Put %s = %q → OK", kv[0], kv[1]))
@@ -446,20 +478,22 @@ func TestDemo(t *testing.T) {
 	time.Sleep(30 * time.Millisecond) // backups apply, and checkpoint, on the next heartbeat
 	r.emit("info", "cluster", "A checkpoint keeps the WAL short, so restart time doesn't grow with every write ever made.")
 
-	// ── Failure: lost and duplicated messages ──
-	r.setPhase("Failure 1: the network drops and duplicates messages")
-	c.Net.SetFaults(transport.Faults{DropRequest: 0.2, DropReply: 0.3, Duplicate: 0.3})
-	r.emit("kill", "nemesis", "the network now loses 20% of requests and 30% of replies, and delivers 30% of messages twice")
-	for _, v := range []string{"$650", "$700", "$750", "$800"} {
-		ver := put("travel", v)
-		r.emit("op", "planner", fmt.Sprintf("Put travel = %q → version %d", v, ver))
+	if full {
+		// ── Failure: lost and duplicated messages ──
+		r.startFailure("Lossy network")
+		c.Net.SetFaults(transport.Faults{DropRequest: 0.2, DropReply: 0.3, Duplicate: 0.3})
+		r.emit("kill", "nemesis", "the network now loses 20% of requests and 30% of replies, and delivers 30% of messages twice")
+		for _, v := range []string{"$650", "$700", "$750", "$800"} {
+			ver := put("travel", v)
+			r.emit("op", "planner", fmt.Sprintf("Put travel = %q → version %d", v, ver))
+		}
+		c.Net.SetFaults(transport.Faults{})
+		r.emit("info", "cluster", "Each version went up by exactly one: a retry reuses its Seq, and the duplicate table answers it with the original reply instead of applying it again.")
+		r.cover("Lost and duplicated messages")
 	}
-	c.Net.SetFaults(transport.Faults{})
-	r.emit("info", "cluster", "Each version went up by exactly one: a retry reuses its Seq, and the duplicate table answers it with the original reply instead of applying it again.")
-	r.cover(demoFailures[0])
 
 	// ── Failure: the coordinator crashes mid-write ──
-	r.setPhase("Failure 2: the coordinator crashes in the middle of a Put")
+	r.startFailure("Coordinator crash")
 	old := c.View().Primary
 	c.Net.SetFaults(transport.Faults{MinDelay: 10 * time.Millisecond, MaxDelay: 10 * time.Millisecond})
 	r.emit("op", "planner", fmt.Sprintf(`Put headset = "$110" → sent to %s`, old))
@@ -476,10 +510,10 @@ func TestDemo(t *testing.T) {
 	d := <-done
 	c.Net.SetFaults(transport.Faults{})
 	r.emit("ok", "planner", fmt.Sprintf("got OK (version %d) after %d ms: its retries, with the same Seq, reached the new coordinator %s; applied exactly once", versions["headset"], d.Milliseconds(), c.View().Primary))
-	r.cover(demoFailures[1])
+	r.cover("Coordinator crashes")
 
 	// ── Failure: the crashed server restarts ──
-	r.setPhase("Failure 3: the crashed server restarts from its disk")
+	r.startFailure("Restart")
 	r.pause.Lock()
 	s := c.Recover(old)
 	r.replace(old, s)
@@ -489,133 +523,139 @@ func TestDemo(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := s.Status()
-	r.emit("restart", "nemesis", fmt.Sprintf("RESTART %s: loads its snapshot (#1–#%d), replays its WAL (%d entries) → log up to #%d, committed up to #%d. Nothing in memory survived.", old, in.WALBase, len(in.WAL), st.LastIndex, st.CommitIndex))
+	snapText := "no snapshot yet"
+	if in.Snapshot != nil {
+		snapText = fmt.Sprintf("loads its snapshot (#1–#%d)", in.WALBase)
+	}
+	r.emit("restart", "nemesis", fmt.Sprintf("RESTART %s: %s, replays its WAL (%s) → log up to #%d, committed up to #%d. Nothing in memory survived.", old, snapText, plural(len(in.WAL), "entry", "entries"), st.LastIndex, st.CommitIndex))
 	c.Resume(old)
 	c.WaitRejoined(old, 5*time.Second)
 	r.emit("info", "cluster", fmt.Sprintf("%s caught up and is a backup again", old))
-	r.cover(demoFailures[2])
+	r.cover("Crashed server restarts from disk")
 
-	// ── Failure: a backup crashes mid-write ──
-	r.setPhase("Failure 4: a backup crashes, then a Put arrives")
-	v := c.View()
-	b := v.Backups[len(v.Backups)-1]
-	c.Kill(b)
-	r.setCrashed(b, true)
-	r.emit("kill", "nemesis", fmt.Sprintf("CRASH backup %s", b))
-	r.emit("op", "planner", `Put keyboard = "$140"`)
-	t0 := time.Now()
-	put("keyboard", "$140")
-	r.emit("ok", "planner", fmt.Sprintf("got OK after %d ms: the commit waited for %s until the view manager dropped it (no ping for 100 ms), then committed with the backups left", time.Since(t0).Milliseconds(), b))
-	r.pause.Lock()
-	s = c.Recover(b)
-	r.replace(b, s)
-	r.pause.Unlock()
-	c.Resume(b)
-	r.emit("restart", "nemesis", fmt.Sprintf("RESTART %s from its disk; it rejoins the same way", b))
-	c.WaitRejoined(b, 5*time.Second)
-	r.cover(demoFailures[3])
+	if full {
+		// ── Failure: a backup crashes mid-write ──
+		r.startFailure("Backup crash")
+		v := c.View()
+		b := v.Backups[len(v.Backups)-1]
+		c.Kill(b)
+		r.setCrashed(b, true)
+		r.emit("kill", "nemesis", fmt.Sprintf("CRASH backup %s", b))
+		r.emit("op", "planner", `Put keyboard = "$140"`)
+		t0 := time.Now()
+		put("keyboard", "$140")
+		r.emit("ok", "planner", fmt.Sprintf("got OK after %d ms: the commit waited for %s until the view manager dropped it (no ping for 100 ms), then committed with the backups left", time.Since(t0).Milliseconds(), b))
+		r.pause.Lock()
+		s = c.Recover(b)
+		r.replace(b, s)
+		r.pause.Unlock()
+		c.Resume(b)
+		r.emit("restart", "nemesis", fmt.Sprintf("RESTART %s from its disk; it rejoins the same way", b))
+		c.WaitRejoined(b, 5*time.Second)
+		r.cover("Backup crashes mid-write")
 
-	// ── Failure: a network partition cuts off the coordinator ──
-	r.setPhase("Failure 5: a partition cuts off the coordinator with one agent")
-	p := c.View().Primary
-	if _, _, err := workerB.StrongGet(demoNS, "dock"); err != nil { // worker-B learns the coordinator
-		t.Fatalf("worker-B StrongGet: %v", err)
-	}
-	workerB.Timeout = 600 * time.Millisecond
-	c.Net.Partition([]string{p, "worker-B"})
-	r.emit("kill", "nemesis", fmt.Sprintf("PARTITION: %s and worker-B can reach only each other", p))
-	errB := make(chan error, 1)
-	go func() {
-		_, err := workerB.Put(demoNS, "dock", []byte("$999"))
-		errB <- err
-	}()
-	r.emit("op", "worker-B", fmt.Sprintf(`Put dock = "$999" → sent to %s`, p))
-	waitFor("the cut-off coordinator to log worker-B's Put", func() bool {
-		st := r.server(p).Status()
-		return st.LastIndex > st.CommitIndex
-	})
-	st = r.server(p).Status()
-	r.emit("step", p, fmt.Sprintf("logged worker-B's Put as #%d, but no backup can receive it → it can never commit", st.LastIndex))
-	nv := c.WaitView(func(v common.View) bool { return v.Primary != p }, 3*time.Second)
-	r.emit("op", "planner", `Put dock = "$200" (on the majority side)`)
-	put("dock", "$200")
-	r.emit("ok", "planner", fmt.Sprintf("got OK from the new coordinator %s", nv.Primary))
-	if err := <-errB; err == nil {
-		t.Errorf("worker-B's Put through the cut-off coordinator succeeded")
-	}
-	r.emit("ok", "worker-B", fmt.Sprintf(`Put dock = "$999" failed: %s could never commit it, so it was never acknowledged (no split brain)`, p))
-	c.Net.Heal()
-	r.emit("restart", "nemesis", "HEAL the partition")
-	c.WaitRejoined(p, 5*time.Second)
-	r.emit("info", "cluster", fmt.Sprintf("%s is a backup again; the $999 it logged is gone everywhere", p))
-	r.cover(demoFailures[4])
-
-	// ── Failure: a client is cut off from the coordinator ──
-	r.setPhase("Failure 6: worker-A is cut off while it caches a value")
-	if v, _, err := workerA.Get(demoNS, "laptop"); err != nil || string(v) != "$1800" {
-		t.Fatalf("worker-A Get laptop: %q, %v", v, err)
-	}
-	waitFor("worker-A to cache laptop", func() bool { return len(workerA.CacheContents()) > 0 })
-	r.emit("cache", "worker-A", "Get laptop → $1800, now cached")
-	p = c.View().Primary
-	c.Net.Cut("worker-A", p)
-	r.emit("kill", "nemesis", fmt.Sprintf("CUT the link between worker-A and coordinator %s", p))
-	r.emit("op", "planner", `Put laptop = "$1700"`)
-	t0 = time.Now()
-	put("laptop", "$1700")
-	r.emit("ok", "planner", fmt.Sprintf("got OK after %d ms: worker-A never answered the invalidation, so after 100 ms the coordinator marked it disconnected and acknowledged anyway", time.Since(t0).Milliseconds()))
-	waitFor("worker-A's cache lease to run out", func() bool { return len(workerA.CacheContents()) == 0 })
-	r.emit("info", "worker-A", "its cache lease couldn't be renewed, so it stopped serving $1800 within 100 ms (bounded staleness)")
-	c.Net.Heal()
-	r.emit("restart", "nemesis", "HEAL the link")
-	if v, _, err := workerA.Get(demoNS, "laptop"); err != nil || string(v) != "$1700" {
-		t.Errorf("worker-A read %q after the link healed: %v", v, err)
-	}
-	r.emit("cache", "worker-A", "Get laptop → $1700 (its bumped epoch told it to clear its whole cache)")
-	r.cover(demoFailures[5])
-
-	// ── Failure: the view manager crashes ──
-	r.setPhase("Failure 7: the view manager crashes")
-	r.pause.Lock()
-	c.KillVM()
-	r.pause.Unlock()
-	r.emit("kill", "nemesis", "CRASH the view manager")
-	put("monitor", "$400")
-	r.emit("ok", "planner", `Put monitor = "$400" → OK: reads and writes don't need the view manager, only failover does`)
-	r.pause.Lock()
-	c.RestartVM()
-	r.pause.Unlock()
-	r.emit("restart", "nemesis", fmt.Sprintf("RESTART the view manager from its saved view %d (a view number is never reused)", c.View().Num))
-	r.cover(demoFailures[6])
-
-	// ── Failure: every server crashes at once ──
-	r.setPhase("Failure 8: every server crashes at once")
-	for _, name := range demoServerNames {
-		c.Kill(name)
-		r.setCrashed(name, true)
-	}
-	r.emit("kill", "nemesis", "CRASH all three servers at the same time")
-	time.Sleep(150 * time.Millisecond)
-	r.pause.Lock()
-	c.RecoverAll()
-	for _, name := range demoServerNames {
-		r.replace(name, c.Servers[name])
-	}
-	r.pause.Unlock()
-	r.emit("restart", "nemesis", "RESTART all three, each from its own snapshot and WAL")
-	for _, name := range demoServerNames {
-		c.Resume(name)
-	}
-	var got []string
-	for _, key := range []string{"laptop", "monitor", "dock", "keyboard", "headset", "travel"} {
-		v, _, err := planner.StrongGet(demoNS, key)
-		if err != nil || string(v) != acked[key] {
-			t.Errorf("after the full restart %s = %q (%v), want %q", key, v, err, acked[key])
+		// ── Failure: a network partition cuts off the coordinator ──
+		r.startFailure("Partition")
+		p := c.View().Primary
+		if _, _, err := workerB.StrongGet(demoNS, "dock"); err != nil { // worker-B learns the coordinator
+			t.Fatalf("worker-B StrongGet: %v", err)
 		}
-		got = append(got, fmt.Sprintf("%s=%s", key, v))
+		workerB.Timeout = 600 * time.Millisecond
+		c.Net.Partition([]string{p, "worker-B"})
+		r.emit("kill", "nemesis", fmt.Sprintf("PARTITION: %s and worker-B can reach only each other", p))
+		errB := make(chan error, 1)
+		go func() {
+			_, err := workerB.Put(demoNS, "dock", []byte("$999"))
+			errB <- err
+		}()
+		r.emit("op", "worker-B", fmt.Sprintf(`Put dock = "$999" → sent to %s`, p))
+		waitFor("the cut-off coordinator to log worker-B's Put", func() bool {
+			st := r.server(p).Status()
+			return st.LastIndex > st.CommitIndex
+		})
+		st = r.server(p).Status()
+		r.emit("step", p, fmt.Sprintf("logged worker-B's Put as #%d, but no backup can receive it → it can never commit", st.LastIndex))
+		nv := c.WaitView(func(v common.View) bool { return v.Primary != p }, 3*time.Second)
+		r.emit("op", "planner", `Put dock = "$200" (on the majority side)`)
+		put("dock", "$200")
+		r.emit("ok", "planner", fmt.Sprintf("got OK from the new coordinator %s", nv.Primary))
+		if err := <-errB; err == nil {
+			t.Errorf("worker-B's Put through the cut-off coordinator succeeded")
+		}
+		r.emit("ok", "worker-B", fmt.Sprintf(`Put dock = "$999" failed: %s could never commit it, so it was never acknowledged (no split brain)`, p))
+		c.Net.Heal()
+		r.emit("restart", "nemesis", "HEAL the partition")
+		c.WaitRejoined(p, 5*time.Second)
+		r.emit("info", "cluster", fmt.Sprintf("%s is a backup again; the $999 it logged is gone everywhere", p))
+		r.cover("Network partition")
+
+		// ── Failure: a client is cut off from the coordinator ──
+		r.startFailure("Client cut off")
+		if v, _, err := workerA.Get(demoNS, "laptop"); err != nil || string(v) != "$1800" {
+			t.Fatalf("worker-A Get laptop: %q, %v", v, err)
+		}
+		waitFor("worker-A to cache laptop", func() bool { return len(workerA.CacheContents()) > 0 })
+		r.emit("cache", "worker-A", "Get laptop → $1800, now cached")
+		p = c.View().Primary
+		c.Net.Cut("worker-A", p)
+		r.emit("kill", "nemesis", fmt.Sprintf("CUT the link between worker-A and coordinator %s", p))
+		r.emit("op", "planner", `Put laptop = "$1700"`)
+		t0 = time.Now()
+		put("laptop", "$1700")
+		r.emit("ok", "planner", fmt.Sprintf("got OK after %d ms: worker-A never answered the invalidation, so after 100 ms the coordinator marked it disconnected and acknowledged anyway", time.Since(t0).Milliseconds()))
+		waitFor("worker-A's cache lease to run out", func() bool { return len(workerA.CacheContents()) == 0 })
+		r.emit("info", "worker-A", "its cache lease couldn't be renewed, so it stopped serving $1800 within 100 ms (bounded staleness)")
+		c.Net.Heal()
+		r.emit("restart", "nemesis", "HEAL the link")
+		if v, _, err := workerA.Get(demoNS, "laptop"); err != nil || string(v) != "$1700" {
+			t.Errorf("worker-A read %q after the link healed: %v", v, err)
+		}
+		r.emit("cache", "worker-A", "Get laptop → $1700 (its bumped epoch told it to clear its whole cache)")
+		r.cover("Client cut off from the coordinator")
+
+		// ── Failure: the view manager crashes ──
+		r.startFailure("View manager crash")
+		r.pause.Lock()
+		c.KillVM()
+		r.pause.Unlock()
+		r.emit("kill", "nemesis", "CRASH the view manager")
+		put("monitor", "$400")
+		r.emit("ok", "planner", `Put monitor = "$400" → OK: reads and writes don't need the view manager, only failover does`)
+		r.pause.Lock()
+		c.RestartVM()
+		r.pause.Unlock()
+		r.emit("restart", "nemesis", fmt.Sprintf("RESTART the view manager from its saved view %d (a view number is never reused)", c.View().Num))
+		r.cover("View manager crashes")
+
+		// ── Failure: every server crashes at once ──
+		r.startFailure("Full restart")
+		for _, name := range demoServerNames {
+			c.Kill(name)
+			r.setCrashed(name, true)
+		}
+		r.emit("kill", "nemesis", "CRASH all three servers at the same time")
+		time.Sleep(150 * time.Millisecond)
+		r.pause.Lock()
+		c.RecoverAll()
+		for _, name := range demoServerNames {
+			r.replace(name, c.Servers[name])
+		}
+		r.pause.Unlock()
+		r.emit("restart", "nemesis", "RESTART all three, each from its own snapshot and WAL")
+		for _, name := range demoServerNames {
+			c.Resume(name)
+		}
+		var got []string
+		for _, key := range []string{"laptop", "monitor", "dock", "keyboard", "headset", "travel"} {
+			v, _, err := planner.StrongGet(demoNS, key)
+			if err != nil || string(v) != acked[key] {
+				t.Errorf("after the full restart %s = %q (%v), want %q", key, v, err, acked[key])
+			}
+			got = append(got, fmt.Sprintf("%s=%s", key, v))
+		}
+		r.emit("ok", "planner", "every acknowledged write survived: "+strings.Join(got, ", "))
+		r.cover("Every server crashes at once")
 	}
-	r.emit("ok", "planner", "every acknowledged write survived: "+strings.Join(got, ", "))
-	r.cover(demoFailures[7])
 
 	r.setPhase("Done")
 	members := c.WaitView(func(v common.View) bool { return len(v.Backups) == 2 }, 5*time.Second).Members()
